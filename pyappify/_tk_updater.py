@@ -83,9 +83,7 @@ PALETTES = {
 MIRROR_KEYS = {
     "": "mirror_default",
     "https://pypi.org/simple/": "mirror_pypi",
-    "https://pypi.tuna.tsinghua.edu.cn/simple": "mirror_tuna",
     "https://mirrors.aliyun.com/pypi/simple/": "mirror_aliyun",
-    "https://mirrors.ustc.edu.cn/pypi/simple/": "mirror_ustc",
     "https://repo.huaweicloud.com/repository/pypi/simple/": "mirror_huawei",
     "https://mirrors.cloud.tencent.com/pypi/simple/": "mirror_tencent",
 }
@@ -989,13 +987,14 @@ class UpdaterWindow:
     def show_error(self, error, title=None, log=True):
         if isinstance(error, InterruptedError) or self.exit_event.is_set():
             return
-        message = str(error) or error.__class__.__name__
-        self.bind_text(self.banner_text, lambda: (self.tr(title) + "\n" if title else "") + message)
+        # A callable error is a translated message that follows the language.
+        message = error if callable(error) else (lambda: str(error) or error.__class__.__name__)
+        self.bind_text(self.banner_text, lambda: (self.tr(title) + "\n" if title else "") + message())
         if not self.banner.winfo_ismapped():
             self.banner.pack(side="top", fill="x", padx=self.theme.px(16),
                              pady=(self.theme.px(12), 0), before=self.content)
         if log:
-            self.list_log.error("%s", message)
+            self.list_log.error("%s", message())
         self.set_status("something_wrong")
 
     def hide_banner(self):
@@ -1447,6 +1446,9 @@ class UpdaterWindow:
         if not succeeded:
             failed = next((row for row in self.steps.values() if row.status == FAILED), None)
             reason = failed.detail if failed else ""
+            if reason.startswith(standalone_updater.PIP_NETWORK_ERROR):
+                self._on_update_failed(lambda: self.tr("pip_network_error"))
+                return
             self._on_update_failed(RuntimeError(reason or self.tr("see_log")))
             return
         self.progress_bar.configure(value=100, style="Success.Horizontal.TProgressbar")

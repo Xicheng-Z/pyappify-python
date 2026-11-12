@@ -84,7 +84,7 @@ class TestProgressReporting(StandaloneRepoTestCase):
             "Collecting six==1.16.0\n", "  some noise\n", "Successfully installed six\n",
         ]))
         process.wait.return_value = 0
-        with mock.patch.object(standalone_updater.subprocess, "Popen", return_value=process):
+        with mock.patch.object(standalone_updater.subprocess, "Popen", return_value=process),                 mock.patch.object(pip_index, "pip_has_index_config", return_value=True):
             standalone_updater.pip_install(self.clone, "requirements.txt", "", mock.Mock(),
                                            on_line=lines.append)
         self.assertEqual(["Collecting six==1.16.0", "Successfully installed six"], lines)
@@ -278,6 +278,25 @@ class TestUpdaterWindow(StandaloneRepoTestCase):
         self.assertEqual("failed", window.steps["checkout"].status)
         self.assertEqual("done", window.steps["rollback"].status)
         self.assertIn("v9.9.9", window.banner_text.cget("text"))
+
+    def test_pip_network_failure_suggests_another_mirror(self):
+        job = standalone.prepare_update_job("v1.1.0", repo_path=self.clone)
+        window = _tk_updater.UpdaterWindow(
+            self.tk_root, job=job, job_path=standalone.write_update_job(job))
+
+        def fail(repo_path, version, profile, log, progress, current_step):
+            current_step[0] = standalone_updater.STEP_DEPENDENCIES
+            raise standalone_updater.PipNetworkError(pip_index.ALIYUN_URL)
+
+        with mock.patch.object(standalone_updater, "_apply_version", side_effect=fail):
+            window.start_job()
+            self.pump(lambda: not window.updating)
+
+        self.assertEqual("failed", window.steps["dependencies"].status)
+        self.assertIn("switch to another pip mirror", window.banner_text.cget("text"))
+        window.set_language(i18n.LANGUAGES[1])
+        self.tk_root.update()
+        self.assertIn("切换到其他 pip 镜像源", window.banner_text.cget("text"))
 
 
 if __name__ == "__main__":

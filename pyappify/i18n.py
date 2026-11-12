@@ -230,20 +230,29 @@ STRINGS = {
         "pip 미러를 저장할 수 없습니다",
     ),
     "mirror_default": (
-        "Default (pip configuration)", "默认（pip 配置）", "預設（pip 設定）",
-        "Predeterminado (configuración de pip)", "既定 (pip の設定)", "기본값 (pip 설정)",
+        "Automatic (fastest mirror)", "自动（最快的镜像源）", "自動（最快的鏡像來源）",
+        "Automático (espejo más rápido)", "自動 (最速のミラー)", "자동 (가장 빠른 미러)",
     ),
     "mirror_pypi": ("PyPI (official)", "PyPI（官方）", "PyPI（官方）", "PyPI (oficial)",
                     "PyPI (公式)", "PyPI (공식)"),
-    "mirror_tuna": ("Tsinghua University (TUNA)", "清华大学（TUNA）", "清華大學（TUNA）",
-                    "Universidad Tsinghua (TUNA)", "清華大学 (TUNA)", "칭화대학교 (TUNA)"),
     "mirror_aliyun": ("Alibaba Cloud", "阿里云", "阿里雲", "Alibaba Cloud", "Alibaba Cloud",
                       "Alibaba Cloud"),
-    "mirror_ustc": ("USTC", "中国科学技术大学", "中國科學技術大學", "USTC", "USTC", "USTC"),
     "mirror_huawei": ("Huawei Cloud", "华为云", "華為雲", "Huawei Cloud", "Huawei Cloud",
                       "Huawei Cloud"),
     "mirror_tencent": ("Tencent Cloud", "腾讯云", "騰訊雲", "Tencent Cloud", "Tencent Cloud",
                        "Tencent Cloud"),
+    "pip_network_error": (
+        "Could not download Python packages. Check your network connection, or switch "
+        "to another pip mirror and update again.",
+        "无法下载 Python 包。请检查网络连接，或切换到其他 pip 镜像源后重新更新。",
+        "無法下載 Python 套件。請檢查網路連線，或切換到其他 pip 鏡像來源後重新更新。",
+        "No se pudieron descargar los paquetes de Python. Revisa tu conexión de red, o cambia "
+        "a otro espejo de pip y actualiza de nuevo.",
+        "Python パッケージをダウンロードできませんでした。ネットワーク接続を確認するか、"
+        "別の pip ミラーに切り替えて、もう一度アップデートしてください。",
+        "Python 패키지를 내려받을 수 없습니다. 네트워크 연결을 확인하거나, "
+        "다른 pip 미러로 바꾼 뒤 다시 업데이트하세요.",
+    ),
     "log": ("Log", "日志", "日誌", "Registro", "ログ", "로그"),
     "copy": ("Copy", "复制", "複製", "Copiar", "コピー", "복사"),
     "open_log_file": ("Open log file", "打开日志文件", "開啟日誌檔", "Abrir archivo de registro",

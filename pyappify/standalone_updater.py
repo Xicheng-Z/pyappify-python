@@ -51,6 +51,29 @@ STATUS_SKIPPED = "skipped"
 STATUS_FAILED = "failed"
 # pip output lines worth showing as the dependency step's detail.
 PIP_PROGRESS_PREFIXES = ("Collecting ", "Downloading ", "Installing ", "Building ", "Successfully ")
+# pip output that means the package index could not be reached or refused us.
+# "(from versions: none)" is how pip reports an index that answered with an
+# error page, as a mirror blocking the user's IP does.
+PIP_NETWORK_MARKERS = (
+    "NewConnectionError", "ConnectTimeoutError", "ReadTimeoutError", "ProxyError",
+    "SSLError", "ConnectionResetError", "RemoteDisconnected", "Max retries exceeded",
+    "Failed to establish a new connection", "Read timed out", "getaddrinfo failed",
+    "Temporary failure in name resolution", "Name or service not known",
+    "Could not fetch URL", "HTTP error 403", "HTTP error 5", "(from versions: none)",
+)
+# The UI swaps this message for a translated hint, so keep it stable.
+PIP_NETWORK_ERROR = "pip could not download packages from the package index."
+
+
+class PipNetworkError(standalone.StandaloneUpdateError):
+    """pip failed because the package index could not be reached."""
+
+    def __init__(self, url):
+        super(PipNetworkError, self).__init__(
+            "{} Check your network connection, or switch to another pip mirror "
+            "and update again. (index: {})".format(PIP_NETWORK_ERROR, url or "pip's default")
+        )
+        self.url = url
 
 
 def _no_progress(step, status, detail=None):
@@ -289,10 +312,6 @@ def pip_install(repo_path, spec, pip_args, log, on_line=None):
         arg in ("--index-url", "-i") or arg.startswith("--index-url=")
         or (arg.startswith("-i") and len(arg) > 2) for arg in args
     )
-    if not explicit_index:
-        url = pip_index.read_url(repo_path, log=log)
-        if url:
-            command.extend(["--index-url", url])
     if spec.endswith(".txt"):
         requirements_path = os.path.join(repo_path, spec)
         if not os.path.isfile(requirements_path):
@@ -303,6 +322,24 @@ def pip_install(repo_path, spec, pip_args, log, on_line=None):
     else:
         command.extend(spec.split())
 
+    url = "" if explicit_index else pip_index.read_url(repo_path, log=log)
+    automatic = False
+    if not explicit_index and not url and not pip_index.pip_has_index_config():
+        url = pip_index.auto_url(repo_path, log=log)
+        automatic = bool(url)
+    if url:
+        try:
+            _run_pip(command[:5] + ["--index-url", url] + command[5:], repo_path, log, on_line, url)
+            return
+        except standalone.StandaloneUpdateError:
+            if not automatic:
+                raise
+            log.warning("pip install with %s failed; retrying with pip's default index", url)
+            pip_index.forget_auto_url(repo_path)
+    _run_pip(command, repo_path, log, on_line, "")
+
+
+def _run_pip(command, repo_path, log, on_line, url):
     log.info("Running: %s", subprocess.list2cmdline(command))
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
@@ -320,12 +357,18 @@ def pip_install(repo_path, spec, pip_args, log, on_line=None):
         errors="replace",
         **kwargs
     )
+    network_error = False
     for line in process.stdout:
         line = line.rstrip()
         log.info("  %s", line)
+        network_error = network_error or any(marker in line for marker in PIP_NETWORK_MARKERS)
         if on_line and line.lstrip().startswith(PIP_PROGRESS_PREFIXES):
             on_line(line.strip())
     if process.wait() != 0:
+        if network_error:
+            error = PipNetworkError(url)
+            log.error("%s", error)
+            raise error
         raise standalone.StandaloneUpdateError(
             "pip install exited with code {}".format(process.returncode)
         )

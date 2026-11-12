@@ -922,6 +922,13 @@ class TestLauncherLayout(StandaloneRepoTestCase):
 
 
 class TestStandalonePipIndex(unittest.TestCase):
+    def setUp(self):
+        from pyappify import pip_index
+        for name, value in (("pip_has_index_config", False), ("auto_url", "")):
+            patcher = mock.patch.object(pip_index, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_invalid_file_uses_defaults_and_warns_during_install(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
             standalone, "find_repo_path", return_value=directory
@@ -930,7 +937,11 @@ class TestStandalonePipIndex(unittest.TestCase):
         ), mock.patch.object(pyappify.updates, "uses_launcher", return_value=False):
             process = mock.Mock(stdout=[])
             process.wait.return_value = 0
-            for content in ('{bad json', '[]', '{}', '{"pip_index_url": 42}',
+            write(os.path.join(directory, "pip-index.json"), '{"auto_pip_index_url": ""}')
+            log = mock.Mock()
+            self.assertEqual("", pyappify.pip_index.read_url(directory, log=log))
+            log.warning.assert_not_called()
+            for content in ('{bad json', '[]', '{"pip_index_url": 42}',
                             '{"pip_index_url": "https://unknown.invalid/"}'):
                 with self.subTest(content=content):
                     write(os.path.join(directory, "pip-index.json"), content)
@@ -973,6 +984,143 @@ class TestStandalonePipIndex(unittest.TestCase):
                     self.assertEqual(args == "--no-deps" and bool(url), "--index-url" in command and selected in command)
                     self.assertIn("demo", command)
             self.assertEqual("", pip_index.read_url(directory))
+
+
+class TestAutoPipIndex(unittest.TestCase):
+    def setUp(self):
+        from pyappify import pip_index
+        self.pip_index = pip_index
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        for target, name, value in ((standalone, "find_repo_path", self.directory),
+                                    (standalone, "state_dir", self.directory)):
+            patcher = mock.patch.object(target, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("PIP_INDEX_URL", None)
+        os.environ.pop(pip_index.DISABLE_ENV, None)
+
+    def test_mirror_list_drops_tuna_and_ustc(self):
+        joined = " ".join(self.pip_index.PIP_INDEX_URLS)
+        self.assertNotIn("tsinghua", joined)
+        self.assertNotIn("ustc", joined)
+        self.assertIn(self.pip_index.ALIYUN_URL, self.pip_index.PIP_INDEX_URLS)
+
+    def test_pick(self):
+        p = self.pip_index
+        huawei, tencent = p.PIP_INDEX_URLS[3], p.PIP_INDEX_URLS[4]
+        # Measured on a Chinese network: Aliyun and Huawei tie, Aliyun wins the tie.
+        self.assertEqual(p.ALIYUN_URL, p.pick({p.PYPI_URL: 0.72, p.ALIYUN_URL: 0.043, huawei: 0.040,
+                                               tencent: 0.30}))
+        self.assertEqual(huawei, p.pick({p.PYPI_URL: 0.72, p.ALIYUN_URL: 0.5, huawei: 0.04}))
+        self.assertEqual(huawei, p.pick({p.PYPI_URL: 0.72, p.ALIYUN_URL: None, huawei: 0.04}))
+        self.assertEqual("", p.pick({p.PYPI_URL: 0.05, p.ALIYUN_URL: 0.4, huawei: 0.5}))
+        self.assertEqual("", p.pick({p.PYPI_URL: None, p.ALIYUN_URL: None}))
+        self.assertEqual("", p.pick({}))
+
+    def test_auto_url_is_cached_and_kept_apart_from_the_choice(self):
+        p = self.pip_index
+        p.write_url(p.PYPI_URL)
+        with mock.patch.object(p, "measure", return_value={p.ALIYUN_URL: 0.04, p.PYPI_URL: 0.7}) as measure:
+            self.assertEqual(p.ALIYUN_URL, p.auto_url())
+            self.assertEqual(p.ALIYUN_URL, p.auto_url())
+            measure.assert_called_once()
+            self.assertEqual(p.PYPI_URL, p.read_url())
+            p.write_url("")
+            self.assertEqual(p.ALIYUN_URL, p.auto_url())
+            measure.assert_called_once()
+            with mock.patch.object(p.time, "time", return_value=time.time() + p.AUTO_MAX_AGE + 1):
+                p.auto_url()
+            self.assertEqual(2, measure.call_count)
+            p.forget_auto_url()
+            p.auto_url()
+            self.assertEqual(3, measure.call_count)
+            os.environ[p.DISABLE_ENV] = "0"
+            self.assertEqual("", p.auto_url())
+            self.assertEqual(3, measure.call_count)
+
+    def test_pip_install_uses_auto_mirror_and_falls_back(self):
+        p = self.pip_index
+        ok = mock.Mock(stdout=[])
+        ok.wait.return_value = 0
+        bad = mock.Mock(stdout=[], returncode=1)
+        bad.wait.return_value = 1
+        with mock.patch.object(p, "pip_has_index_config", return_value=False), mock.patch.object(
+            p, "measure", return_value={p.ALIYUN_URL: 0.04, p.PYPI_URL: 0.7}
+        ):
+            with mock.patch.object(standalone_updater.subprocess, "Popen", return_value=ok) as popen:
+                standalone_updater.pip_install(self.directory, "demo", "--no-deps", mock.Mock())
+            command = popen.call_args.args[0]
+            self.assertEqual(p.ALIYUN_URL, command[command.index("--index-url") + 1])
+            self.assertEqual("demo", command[-1])
+
+            log = mock.Mock()
+            with mock.patch.object(standalone_updater.subprocess, "Popen", side_effect=[bad, ok]) as popen:
+                standalone_updater.pip_install(self.directory, "demo", "", log)
+            self.assertIn("--index-url", popen.call_args_list[0].args[0])
+            self.assertNotIn("--index-url", popen.call_args_list[1].args[0])
+            log.warning.assert_called_once()
+            self.assertIsNone(json.loads(read(p.config_path()))[p.AUTO_KEY])
+
+            p.write_url(p.PIP_INDEX_URLS[3])
+            with mock.patch.object(standalone_updater.subprocess, "Popen", side_effect=[bad, ok]):
+                with self.assertRaises(standalone.StandaloneUpdateError):
+                    standalone_updater.pip_install(self.directory, "demo", "", mock.Mock())
+
+    def test_connection_errors_raise_pip_network_error(self):
+        p = self.pip_index
+        p.write_url(p.PIP_INDEX_URLS[3])
+
+        def pip_run(*lines, code=1):
+            process = mock.Mock(stdout=[line + "\n" for line in lines], returncode=code)
+            process.wait.return_value = code
+            return process
+
+        network = (
+            "WARNING: Retrying (Retry(total=4)) after connection broken by "
+            "'NewConnectionError(...: Failed to establish a new connection)': /simple/six/",
+            "ERROR: Could not find a version that satisfies the requirement six (from versions: none)",
+        )
+        for lines in ((network[0], "ERROR: No matching distribution found for six"), (network[1],)):
+            with self.subTest(lines=lines):
+                with mock.patch.object(standalone_updater.subprocess, "Popen", return_value=pip_run(*lines)):
+                    with self.assertRaises(standalone_updater.PipNetworkError) as caught:
+                        standalone_updater.pip_install(self.directory, "six", "", mock.Mock())
+                message = str(caught.exception)
+                self.assertTrue(message.startswith(standalone_updater.PIP_NETWORK_ERROR))
+                self.assertIn(p.PIP_INDEX_URLS[3], message)
+        with mock.patch.object(standalone_updater.subprocess, "Popen",
+                               return_value=pip_run("error: subprocess-exited-with-error")):
+            with self.assertRaises(standalone.StandaloneUpdateError) as caught:
+                standalone_updater.pip_install(self.directory, "six", "", mock.Mock())
+        self.assertNotIsInstance(caught.exception, standalone_updater.PipNetworkError)
+        # Seen before a network error, these lines do not make a success fail.
+        with mock.patch.object(standalone_updater.subprocess, "Popen",
+                               return_value=pip_run(network[0], "Successfully installed six", code=0)):
+            standalone_updater.pip_install(self.directory, "six", "", mock.Mock())
+
+    def test_pip_config_disables_auto_mirror(self):
+        p = self.pip_index
+        ok = mock.Mock(stdout=[])
+        ok.wait.return_value = 0
+        with mock.patch.object(p, "pip_has_index_config", return_value=True), mock.patch.object(
+            p, "measure"
+        ) as measure, mock.patch.object(standalone_updater.subprocess, "Popen", return_value=ok) as popen:
+            standalone_updater.pip_install(self.directory, "demo", "", mock.Mock())
+        measure.assert_not_called()
+        self.assertNotIn("--index-url", popen.call_args.args[0])
+        os.environ["PIP_INDEX_URL"] = "https://example.invalid/simple/"
+        self.assertTrue(p.pip_has_index_config())
+        del os.environ["PIP_INDEX_URL"]
+        listing = mock.Mock(stdout="global.index-url='https://example.invalid/'\n")
+        with mock.patch.object(p.subprocess, "run", return_value=listing):
+            self.assertTrue(p.pip_has_index_config())
+        listing.stdout = "global.timeout='60'\n"
+        with mock.patch.object(p.subprocess, "run", return_value=listing):
+            self.assertFalse(p.pip_has_index_config())
 
 
 if __name__ == "__main__":

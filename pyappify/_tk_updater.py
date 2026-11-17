@@ -90,6 +90,7 @@ MIRROR_KEYS = {
 
 KIND_KEYS = {
     standalone.KIND_BRANCH: "kind_branch",
+    standalone.KIND_COMMIT: "kind_commit",
     standalone.KIND_LOCAL: "kind_local",
     standalone.KIND_PULL: "kind_pr",
 }

@@ -10,7 +10,13 @@ from unittest import mock
 
 import pyappify
 from pyappify import standalone, standalone_updater
-from pyappify.versions import is_release_version, select_kept_tags, sort_version_tags
+from pyappify.versions import (
+    is_commit_version,
+    is_release_version,
+    is_version_tag,
+    select_kept_tags,
+    sort_version_tags,
+)
 
 try:
     import dulwich  # noqa: F401
@@ -80,6 +86,36 @@ class TestVersionTags(unittest.TestCase):
         self.assertFalse(is_release_version("1.5.0-beta"))
         self.assertFalse(is_release_version("v1.5.0.beta"))
         self.assertFalse(is_release_version("latest"))
+
+    # Shared with the launcher (git.rs, versions.ts) and pyappify-action (versions.test.js).
+    def test_unconventional_version_tags(self):
+        for tag in [
+            "v1.2.3", "1.2.3", "V1.2.3", "v1.2", "1.2", "v1", "v1.2.3.4", "2026.11.17",
+            "v1.2.3-beta", "v1.2.3.rc.2", "v1.2.3-beta.2", "1.2.3b2", "1.2.3rc1", "1.2.3-RC1",
+            "1.2.3-preview", "1.2.3.dev4", "1.2.3_alpha_1", "1.2.3.post1", "1.2.3-hotfix",
+            "release-1.2.3", "app-v1.2.3", "app/v1.2.3-beta.1", "my_app_1.0", "app-v5",
+        ]:
+            self.assertTrue(is_version_tag(tag), tag)
+        for tag in [
+            "", "latest", "main", "1", "2024", "1234567", "a1b2c3d", "1234e56",
+            "7fa243f331892d478c4e450f6215495ca3b48258", "v1.2.3.4.5", "1.2.3-", "-1.2.3", "v",
+            "release", "release-", "1..2", "build-5", "pr/7", "local/feature",
+        ]:
+            self.assertFalse(is_version_tag(tag), tag)
+        ascending = [
+            "v1.0.0", "v1.2", "1.2.0.1", "v1.2.3.dev1", "v1.2.3a1", "v1.2.3-alpha.2",
+            "v1.2.3-beta", "v1.2.3b1", "v1.2.3-beta.2", "v1.2.3-hotfix", "v1.2.3-preview",
+            "v1.2.3rc1", "v1.2.3", "v1.2.3.post1", "release-1.3", "app-v2",
+        ]
+        self.assertEqual(ascending[::-1], sort_version_tags(ascending[::-1] + ["latest", "main"]))
+        self.assertEqual(["1.2.0", "v1.2"], sort_version_tags(["v1.2", "1.2.0"]))
+        for tag in ["v1.2.3", "1.2", "release-1.2.3", "1.2.3.post1", "v1", "a1b2c3d"]:
+            self.assertTrue(is_release_version(tag), tag)
+        for tag in ["v1.2.3-beta", "1.2.3rc1", "1.2.3-hotfix", "1.2.3.dev1", "latest"]:
+            self.assertFalse(is_release_version(tag), tag)
+        self.assertTrue(is_commit_version("a1b2c3d"))
+        self.assertFalse(is_commit_version("v1.2.3"))
+        self.assertFalse(is_commit_version("abc"))
 
 
 class TestProfileParsing(unittest.TestCase):
@@ -685,6 +721,49 @@ class TestBranchVersions(StandaloneRepoTestCase):
         self.assertTrue(pyappify.is_local_checkout())
         pyappify.pyappify_version = "1.2.5"
         self.assertFalse(pyappify.is_local_checkout())
+
+
+def git_output(cwd, *args):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class TestCommitVersions(StandaloneRepoTestCase):
+    """Without version tags the versions are the recent commits of the default branch."""
+
+    written_job = TestBranchVersions.written_job
+    run_job = TestBranchVersions.run_job
+
+    def setUp(self):
+        super().setUp()
+        # The clone is at the first commit; the remote gets one more after it.
+        self.commit_file("app.txt", "main\n", "Unreleased work")
+        for repo in (self.remote, self.clone):
+            for tag in git_output(repo, "tag").split():
+                git(repo, "tag", "-d", tag)
+
+    def test_lists_recent_commits_and_updates_to_one(self):
+        self.assertEqual(
+            standalone.commit_version_name(self.head()), standalone.detect_app_version(self.clone)
+        )
+        versions = standalone.get_version_list(release_only=True)
+        main = git_output(self.remote, "rev-parse", "main")
+        self.assertEqual({"commit"}, {version["kind"] for version in versions})
+        self.assertEqual(main[:7], versions[0]["version"])
+        self.assertEqual(main[:7] + " Unreleased work", versions[0]["title"])
+        self.assertEqual(["Unreleased work"], versions[0]["update_note"])
+        self.assertEqual(versions[1]["version"], versions[0]["previous_version"])
+        count = int(git_output(self.remote, "rev-list", "--count", "main"))
+        self.assertEqual(min(count, 30), len(versions))
+
+        with mock.patch.object(standalone, "_start_updater") as start:
+            pyappify.update_to_version(versions[0]["version"])
+        succeeded, _relaunch, _log = self.run_job(self.written_job(start))
+
+        self.assertTrue(succeeded)
+        self.assertEqual(main.encode(), self.head())
+        self.assertEqual("main\n", read(os.path.join(self.clone, "app.txt")))
 
 
 class TestGitHubRemote(unittest.TestCase):

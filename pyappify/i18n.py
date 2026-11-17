@@ -152,6 +152,7 @@ STRINGS = {
     "kind_release": ("Release", "正式版", "正式版", "Estable", "リリース", "정식"),
     "kind_prerelease": ("Pre-release", "预览版", "預覽版", "Preliminar", "プレリリース", "사전 출시"),
     "kind_branch": ("Branch", "分支", "分支", "Rama", "ブランチ", "브랜치"),
+    "kind_commit": ("Commit", "提交", "提交", "Commit", "コミット", "커밋"),
     "kind_local": ("Local branch", "本地分支", "本機分支", "Rama local", "ローカルブランチ", "로컬 브랜치"),
     "kind_pr": ("Pull request", "拉取请求", "拉取請求", "Pull request", "プルリクエスト", "풀 리퀘스트"),
     "relation_current": ("✓ Installed", "✓ 已安装", "✓ 已安裝", "✓ Instalada", "✓ インストール済み", "✓ 설치됨"),

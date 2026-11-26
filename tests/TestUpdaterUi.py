@@ -286,17 +286,67 @@ class TestUpdaterWindow(StandaloneRepoTestCase):
 
         def fail(repo_path, version, profile, log, progress, current_step):
             current_step[0] = standalone_updater.STEP_DEPENDENCIES
-            raise standalone_updater.PipNetworkError(pip_index.ALIYUN_URL)
+            # The automatic choice tried Aliyun, then pip's default.
+            raise standalone_updater.PipNetworkError([pip_index.ALIYUN_URL, ""])
 
-        with mock.patch.object(standalone_updater, "_apply_version", side_effect=fail):
+        with mock.patch.object(standalone_updater, "_apply_version", side_effect=fail), \
+                mock.patch.object(standalone_updater, "relaunch") as relaunch:
+            window.start_job()
+            self.pump(lambda: not window.updating and window.busy == 0)
+
+            self.assertEqual("failed", window.steps["dependencies"].status)
+            self.assertIn("switch to another pip mirror", window.banner_text.cget("text"))
+            # The old app waits for a retry instead of restarting at once.
+            relaunch.assert_not_called()
+            self.assertIs(job, window.pending_relaunch)
+            self.assertEqual("Retry", window.retry_button.cget("text"))
+            box = window.retry_mirror_box
+            self.assertEqual("readonly", str(box.cget("state")))
+
+            # Both failed indexes are marked, and a mirror that has not failed is offered.
+            labels = list(window.root.tk.splitlist(box.cget("values")))
+            urls = list(pip_index.PIP_INDEX_URLS)
+            self.assertIn("unreachable", labels[urls.index("")])
+            self.assertIn("unreachable", labels[urls.index(pip_index.ALIYUN_URL)])
+            self.assertNotIn("unreachable", labels[urls.index("https://pypi.org/simple/")])
+            self.assertEqual("https://pypi.org/simple/", urls[box.current()])
+
+            window.set_language(i18n.LANGUAGES[1])
+            self.tk_root.update()
+            self.assertIn("切换到其他 pip 镜像源", window.banner_text.cget("text"))
+            self.assertEqual("重试", window.retry_button.cget("text"))
+            labels = list(window.root.tk.splitlist(box.cget("values")))
+            self.assertIn("无法连接", labels[urls.index(pip_index.ALIYUN_URL)])
+            self.assertNotIn("无法连接", box.get())
+
+            box.current(3)
+
+        with mock.patch.object(standalone_updater, "pip_install"), \
+                mock.patch.object(standalone_updater, "relaunch") as relaunch:
+            window._retry_update()
+            self.pump(lambda: not window.updating)
+            # Retry saves the mirror chosen in the picker first.
+            self.assertEqual(pip_index.PIP_INDEX_URLS[3], pip_index.read_url(self.clone))
+            self.assertEqual("done", window.steps["checkout"].status)
+            self.assertIsNone(window.pending_relaunch)
+            self.assertIsNone(window.relaunch_pending_app())
+        if window.close_after:
+            self.tk_root.after_cancel(window.close_after)
+
+    def test_closing_after_a_pip_network_failure_restarts_the_old_app(self):
+        job = standalone.prepare_update_job("v1.1.0", repo_path=self.clone)
+        window = _tk_updater.UpdaterWindow(
+            self.tk_root, job=job, job_path=standalone.write_update_job(job))
+        error = standalone_updater.PipNetworkError("")
+        with mock.patch.object(standalone_updater, "_apply_version", side_effect=error), \
+                mock.patch.object(standalone_updater, "relaunch") as relaunch:
             window.start_job()
             self.pump(lambda: not window.updating)
-
-        self.assertEqual("failed", window.steps["dependencies"].status)
-        self.assertIn("switch to another pip mirror", window.banner_text.cget("text"))
-        window.set_language(i18n.LANGUAGES[1])
-        self.tk_root.update()
-        self.assertIn("切换到其他 pip 镜像源", window.banner_text.cget("text"))
+            relaunch.assert_not_called()
+            window.relaunch_pending_app()
+            relaunch.assert_called_once_with(job, {}, mock.ANY)
+            window.relaunch_pending_app()
+            relaunch.assert_called_once()
 
 
 if __name__ == "__main__":

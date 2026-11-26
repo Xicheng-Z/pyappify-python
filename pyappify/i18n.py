@@ -242,6 +242,28 @@ STRINGS = {
                       "Huawei Cloud"),
     "mirror_tencent": ("Tencent Cloud", "腾讯云", "騰訊雲", "Tencent Cloud", "Tencent Cloud",
                        "Tencent Cloud"),
+    "retry_mirror_title": (
+        "Choose another pip mirror, then retry",
+        "请选择其他 pip 镜像源，然后重试",
+        "請選擇其他 pip 鏡像來源，然後重試",
+        "Elige otro espejo de pip y vuelve a intentarlo",
+        "別の pip ミラーを選んで、再試行してください",
+        "다른 pip 미러를 선택한 뒤 다시 시도하세요",
+    ),
+    "retry_mirror_hint": (
+        "The package index could not be reached. The app restarts on its previous version "
+        "when you close this window.",
+        "无法连接到软件包源。关闭此窗口后，应用将以之前的版本重新启动。",
+        "無法連線到套件來源。關閉此視窗後，應用程式將以先前的版本重新啟動。",
+        "No se pudo conectar con el índice de paquetes. La aplicación se reiniciará con la "
+        "versión anterior al cerrar esta ventana.",
+        "パッケージインデックスに接続できませんでした。このウィンドウを閉じると、"
+        "アプリは以前のバージョンで再起動します。",
+        "패키지 인덱스에 연결할 수 없습니다. 이 창을 닫으면 앱이 이전 버전으로 다시 시작됩니다.",
+    ),
+    "mirror_unreachable": ("unreachable", "无法连接", "無法連線", "sin conexión", "接続できません",
+                           "연결 불가"),
+    "retry_update": ("Retry", "重试", "重試", "Reintentar", "再試行", "다시 시도"),
     "pip_network_error": (
         "Could not download Python packages. Check your network connection, or switch "
         "to another pip mirror and update again.",

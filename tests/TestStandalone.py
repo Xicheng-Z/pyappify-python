@@ -400,6 +400,40 @@ class TestStandaloneUpdater(StandaloneRepoTestCase):
         self.assertEqual("1.0.0\n", read(os.path.join(self.clone, "app.txt")))
         relaunch.assert_called_once_with(mock.ANY, {}, mock.ANY)
 
+    def test_network_error_names_every_unreachable_index(self):
+        aliyun = "https://mirrors.aliyun.com/pypi/simple/"
+        message = str(standalone_updater.PipNetworkError([aliyun, ""]))
+        self.assertIn("(index: {}, pip's default)".format(aliyun), message)
+        self.assertEqual([aliyun, ""], standalone_updater.failed_indexes(message))
+        self.assertEqual([], standalone_updater.failed_indexes("pip install exited with code 1"))
+
+        with mock.patch.object(standalone_updater.pip_index, "read_url", return_value=""), \
+                mock.patch.object(standalone_updater.pip_index, "pip_has_index_config",
+                                  return_value=False), \
+                mock.patch.object(standalone_updater.pip_index, "auto_url", return_value=aliyun), \
+                mock.patch.object(standalone_updater.pip_index, "forget_auto_url"), \
+                mock.patch.object(standalone_updater, "_run_pip", side_effect=lambda *args:
+                                  (_ for _ in ()).throw(standalone_updater.PipNetworkError(args[-1]))):
+            with self.assertRaises(standalone_updater.PipNetworkError) as raised:
+                standalone_updater.pip_install(self.clone, "six", "", mock.Mock())
+        self.assertEqual([aliyun, ""], raised.exception.urls)
+
+    def test_can_leave_the_app_stopped_after_a_pip_network_error(self):
+        self.add_remote_release("v1.2.0", requirements="six==1.17.0\n")
+        standalone.fetch_tags(self.clone)
+        before = self.head()
+
+        with mock.patch.object(
+            standalone_updater, "pip_install",
+            side_effect=standalone_updater.PipNetworkError(""),
+        ), mock.patch.object(standalone_updater, "relaunch") as relaunch:
+            succeeded = standalone_updater.run_job(
+                self.job("v1.2.0"), mock.Mock(), relaunch_after_network_error=False)
+
+        self.assertFalse(succeeded)
+        self.assertEqual(before, self.head())
+        relaunch.assert_not_called()
+
     def test_relaunch_restores_environment_and_sets_update_variables(self):
         job = self.job("v1.1.0", relaunch={
             "argv": [sys.executable, "-c", "pass"], "cwd": self.clone, "pythonpath": None,

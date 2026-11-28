@@ -16,6 +16,7 @@ _CSIDL_PROGRAMS = 0x0002  # %APPDATA%\Microsoft\Windows\Start Menu\Programs
 _CSIDL_DESKTOPDIRECTORY = 0x0010
 _LINK_FLAGS_OFFSET = 0x14  # MS-SHLLINK ShellLinkHeader.LinkFlags
 _RUN_AS_ADMIN_FLAG = 0x00002000  # RunAsUser: "Run as administrator"
+_ADMIN_SHORTCUT_SUFFIX = " (Admin)"
 _INVALID_FILE_NAME_CHARS = '<>:"/\\|?*'
 _POWERSHELL_TIMEOUT_SECONDS = 30
 
@@ -68,7 +69,8 @@ def create_shortcut(
     when it exists, also in a development checkout:
 
     - ``name``: the shortcut's file and display name; the yml ``name``, else
-      the working directory's folder name.
+      the working directory's folder name. When ``run_as_admin`` is true,
+      ``" (Admin)"`` is appended so admin and normal shortcuts can coexist.
     - ``target`` and ``arguments``: built like the launcher's shortcut from
       the profile's ``main_script``: a ``.py`` script runs with the app's
       Python (``pythonw.exe`` when ``use_pythonw`` is true, else
@@ -81,7 +83,9 @@ def create_shortcut(
     - ``working_dir``: the current directory.
     - ``icon``: an .ico path; defaults to the yml ``icon`` (or the same path
       with an .ico extension), else the target's own icon.
-    - ``run_as_admin``: the current profile's ``admin`` (or ``uac``) setting.
+    - ``run_as_admin``: when omitted (``None``), checks whether the current
+      process is running as administrator and creates the corresponding
+      shortcut.
 
     Shortcuts go to the Start Menu (``start_menu``) and/or Desktop
     (``desktop``), or to ``directories`` when given; a location set to False
@@ -134,20 +138,23 @@ def _shortcut_settings(name, target, arguments, working_dir, icon, run_as_admin,
             arguments = default_arguments
     if not isinstance(arguments, str):
         arguments = subprocess.list2cmdline(list(arguments or []))
+    if run_as_admin is None:
+        run_as_admin = _is_current_user_admin()
+    else:
+        run_as_admin = bool(run_as_admin)
     name = _safe_file_name(
         name or str(config.get("name") or "") or os.path.basename(working_dir)
     )
+    name = _shortcut_name(name, run_as_admin)
     if icon is None:
         icon = _resolve_icon(working_dir, str(config.get("icon") or ""))
-    if run_as_admin is None:
-        run_as_admin = _is_truthy(profile.get("admin", profile.get("uac")))
     return {
         "name": name,
         "target": os.path.abspath(target),
         "arguments": arguments,
         "working_dir": working_dir,
         "icon": os.path.abspath(icon) if icon else "",
-        "run_as_admin": bool(run_as_admin),
+        "run_as_admin": run_as_admin,
     }
 
 
@@ -240,6 +247,22 @@ def _is_truthy(value):
     if isinstance(value, str):
         return value.strip().lower() in ("true", "yes", "on", "1")
     return bool(value)
+
+
+def _is_current_user_admin():
+    """Return whether the current Windows process is running elevated."""
+    if os.name != "nt" or not _process.ctypes:
+        return False
+    try:
+        return bool(_process.ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def _shortcut_name(name, run_as_admin):
+    if run_as_admin and not name.endswith(_ADMIN_SHORTCUT_SUFFIX):
+        return name + _ADMIN_SHORTCUT_SUFFIX
+    return name
 
 
 def _safe_file_name(name):

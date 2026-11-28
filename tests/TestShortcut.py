@@ -168,12 +168,43 @@ class TestCreateShortcut(unittest.TestCase):
         }
         return mock.patch.object(shortcut, "_known_folder", side_effect=folders.__getitem__)
 
+    def fake_desktop_roots(self, **roots):
+        environ = {k: v for k, v in os.environ.items()
+                   if k.upper() not in {n.upper() for n in shortcut._DESKTOP_ROOT_VARIABLES}}
+        environ.update(roots)
+        return mock.patch.dict(os.environ, environ, clear=True)
+
+    def test_refresh_updates_existing_onedrive_desktop_shortcuts(self):
+        self.write_yml('name: "ok-demo"\n')
+        onedrive = os.path.join(self.root, "OneDrive")
+        business = os.path.join(self.root, "OneDrive - Work")
+        os.makedirs(os.path.join(onedrive, "Desktop"))
+        kwargs = dict(target=sys.executable, arguments=["main.py"], working_dir=self.working)
+        onedrive_link = os.path.join(onedrive, "Desktop", "ok-demo.lnk")
+        local_link = os.path.join(self.root, "Desktop", "ok-demo.lnk")
+        pyappify.create_shortcut(directories=[os.path.join(onedrive, "Desktop")], **kwargs)
+        pyappify.create_shortcut(directories=[os.path.join(self.root, "Desktop")], **kwargs)
+
+        with self.fake_known_folders(), self.fake_desktop_roots(
+            OneDrive=onedrive, OneDriveConsumer=onedrive, OneDriveCommercial=business,
+            USERPROFILE=self.root,
+        ):
+            refreshed = pyappify.refresh_shortcuts(
+                target=sys.executable, arguments=["main.py", "--v2"], working_dir=self.working
+            )
+
+        self.assertEqual(
+            [os.path.join(self.root, "Programs", "ok-demo.lnk"), local_link, onedrive_link], refreshed
+        )
+        self.assertEqual("main.py --v2", read_shortcut(onedrive_link)["arguments"])
+        self.assertFalse(os.path.exists(business), "a missing Desktop is not created")
+
     def test_refresh_writes_start_menu_and_only_an_existing_desktop_shortcut(self):
         self.write_yml('name: "ok-demo"\n')
         kwargs = dict(target=sys.executable, arguments=["main.py"], working_dir=self.working)
         desktop_link = os.path.join(self.root, "Desktop", "ok-demo.lnk")
 
-        with self.fake_known_folders():
+        with self.fake_known_folders(), self.fake_desktop_roots():
             first = pyappify.refresh_shortcuts(**kwargs)
             self.assertEqual([os.path.join(self.root, "Programs", "ok-demo.lnk")], first)
             self.assertFalse(os.path.exists(desktop_link))
@@ -185,7 +216,7 @@ class TestCreateShortcut(unittest.TestCase):
 
         self.assertEqual(first + [desktop_link], second)
         self.assertEqual("main.py --v2", read_shortcut(desktop_link)["arguments"])
-        with self.fake_known_folders():
+        with self.fake_known_folders(), self.fake_desktop_roots():
             self.assertEqual([], pyappify.refresh_shortcuts(
                 target=sys.executable, arguments=["main.py", "--v2"], working_dir=self.working
             ))

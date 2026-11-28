@@ -17,6 +17,8 @@ _CSIDL_DESKTOPDIRECTORY = 0x0010
 _LINK_FLAGS_OFFSET = 0x14  # MS-SHLLINK ShellLinkHeader.LinkFlags
 _RUN_AS_ADMIN_FLAG = 0x00002000  # RunAsUser: "Run as administrator"
 _ADMIN_SHORTCUT_SUFFIX = " (Admin)"
+# Roots whose "Desktop" folder may hold an older copy of the Desktop shortcut.
+_DESKTOP_ROOT_VARIABLES = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial", "USERPROFILE")
 _INVALID_FILE_NAME_CHARS = '<>:"/\\|?*'
 _POWERSHELL_TIMEOUT_SECONDS = 30
 
@@ -106,8 +108,11 @@ def create_shortcut(
 def refresh_shortcuts(target=None, arguments=None, working_dir=None, profile=None, command=None):
     """Refresh the app's shortcuts the way the launcher does after starting it.
 
-    The Start Menu shortcut is always written; the Desktop one is only updated
-    when it already exists, so a shortcut the user deleted is not recreated.
+    The Start Menu shortcut is always written; Desktop ones are only updated
+    when they already exist, so a shortcut the user deleted is not recreated.
+    Besides the current Desktop, the OneDrive Desktop folders (and the local
+    one OneDrive replaced) are checked, since the shortcut may have been made
+    before or after Desktop was moved into OneDrive.
     Arguments default as in :func:`create_shortcut`. Returns the paths of the
     shortcuts that were created or changed.
     """
@@ -117,10 +122,27 @@ def refresh_shortcuts(target=None, arguments=None, working_dir=None, profile=Non
         None, target, arguments, working_dir, None, None, profile, command
     )
     directories = [_known_folder(_CSIDL_PROGRAMS)]
-    desktop = _known_folder(_CSIDL_DESKTOPDIRECTORY)
-    if os.path.isfile(os.path.join(desktop, settings["name"] + ".lnk")):
-        directories.append(desktop)
+    for desktop in _desktop_directories():
+        if os.path.isfile(os.path.join(desktop, settings["name"] + ".lnk")):
+            directories.append(desktop)
     return _write_all(directories, settings)
+
+
+def _desktop_directories():
+    """The current Desktop first, then other Desktop folders OneDrive may hold or have replaced."""
+    candidates = [_known_folder(_CSIDL_DESKTOPDIRECTORY)]
+    for variable in _DESKTOP_ROOT_VARIABLES:
+        root = os.environ.get(variable)
+        if root:
+            candidates.append(os.path.join(root, "Desktop"))
+    directories = []
+    seen = set()
+    for directory in candidates:
+        key = os.path.normcase(os.path.abspath(directory))
+        if key not in seen:
+            seen.add(key)
+            directories.append(directory)
+    return directories
 
 
 def _shortcut_settings(name, target, arguments, working_dir, icon, run_as_admin, profile, command=None):

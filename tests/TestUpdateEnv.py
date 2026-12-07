@@ -1,5 +1,9 @@
 import importlib
 import os
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
@@ -7,6 +11,8 @@ import pyappify
 
 
 ENV_KEYS = (
+    "PYAPPIFY_VERSION",
+    "PYAPPIFY_EXECUTABLE",
     "PYAPPIFY_APP_VERSION",
     "PYAPPIFY_APP_STARTING_VERSION",
     "PYAPPIFY_UPDATE_NOTE",
@@ -100,18 +106,81 @@ class TestUpdateEnv(unittest.TestCase):
 
     def test_without_launcher_uses_version_tag_of_the_checkout(self):
         pyappify.standalone.detect_app_checkout.return_value = ("v1.4.0", "main")
-        old_executable = os.environ.pop("PYAPPIFY_EXECUTABLE", None)
-        self.addCleanup(
-            lambda: old_executable is not None
-            and os.environ.__setitem__("PYAPPIFY_EXECUTABLE", old_executable)
-        )
-
         module = self._reload_with_env()
 
         self.assertEqual("v1.4.0", module.app_version)
         self.assertEqual("main", module.app_ref)
         self.assertEqual("v1.4.0", module.app_starting_version)
         self.assertFalse(module.is_app_updated())
+
+    def test_direct_start_with_launcher_file_detects_installed_version(self):
+        pyappify.standalone.detect_app_checkout.return_value = ("v1.4.0", None)
+        with TemporaryDirectory() as directory:
+            executable = Path(directory) / "demo.exe"
+            executable.touch()
+            module = self._reload_with_env(PYAPPIFY_EXECUTABLE=str(executable))
+
+        self.assertEqual("v1.4.0", module.app_version)
+        self.assertEqual("v1.4.0", module.app_starting_version)
+        self.assertIsNone(module.app_ref)
+        self.assertFalse(module.is_app_updated())
+
+    def test_launcher_metadata_takes_precedence(self):
+        detect = pyappify.standalone.detect_app_checkout
+        detect.reset_mock()
+        for launcher in ("1.2.1", "1.2.2"):
+            with self.subTest(launcher=launcher):
+                module = self._reload_with_env(PYAPPIFY_VERSION=launcher, PYAPPIFY_APP_VERSION="v2.0.0")
+                self.assertEqual("v2.0.0", module.app_version)
+                module = self._reload_with_env(PYAPPIFY_VERSION=launcher)
+                self.assertIsNone(module.app_version)
+        detect.assert_not_called()
+
+    def test_without_dulwich_import_and_launcher_query_still_work(self):
+        # -S disables site packages; no Dulwich import hook or package mutation.
+        script = """
+import importlib.util
+import sys
+from unittest import mock
+assert importlib.util.find_spec("dulwich") is None
+import pyappify
+if sys.argv[1] == "launcher":
+    assert pyappify.pyappify_version == "1.2.2"
+    assert pyappify.app_version == "v1.2.0"
+    assert pyappify.app_starting_version == "v1.2.0"
+    assert not pyappify.is_app_updated()
+    with mock.patch.object(pyappify.launcher, "_run_launcher_api") as api:
+        api.return_value = [{"version": "v1.2.0"}]
+        assert pyappify.get_version_list() == api.return_value
+        assert api.call_args[0][0][0] == "--get-version-list"
+        api.assert_called_once()
+    sys.exit(0)
+assert pyappify.app_version is None
+assert pyappify.app_starting_version is None
+assert not pyappify.is_app_updated()
+with mock.patch.object(pyappify.launcher, "_run_launcher_api") as api:
+    for launcher_file in (None, "demo.exe"):
+        pyappify.pyappify_executable = launcher_file
+        try:
+            pyappify.get_version_list()
+        except pyappify.standalone.StandaloneUpdateError as exc:
+            assert "Dulwich" in str(exc) and "Python 3.10+" in str(exc), str(exc)
+        else:
+            raise AssertionError("Missing standalone dependency was not reported")
+    api.assert_not_called()
+"""
+        source = Path(pyappify.__file__).resolve().parent.parent
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYAPPIFY_")}
+        env["PYTHONPATH"] = str(source)
+        for mode in ("direct", "launcher"):
+            with self.subTest(mode=mode):
+                if mode == "launcher":
+                    env.update(PYAPPIFY_VERSION="1.2.2", PYAPPIFY_APP_VERSION="v1.2.0")
+                result = subprocess.run(
+                    [sys.executable, "-S", "-c", script, mode], env=env, cwd=str(source),
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
     def test_reads_locale_with_english_fallback(self):
         self.assertEqual("zh-CN", self._reload_with_env(PYAPPIFY_LOCALE="zh-CN").get_locale())

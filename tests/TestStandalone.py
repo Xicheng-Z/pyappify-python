@@ -966,6 +966,91 @@ class TestLauncherLayout(StandaloneRepoTestCase):
         self.assertEqual("current", versions[-1]["relation"])
         self.assertFalse(standalone.is_plain_checkout(self.working))
 
+    def test_direct_start_fetches_installed_repo_tags_in_a_fresh_process(self):
+        for old_layout in (False, True):
+            with self.subTest(old_layout=old_layout):
+                with tempfile.TemporaryDirectory(dir=self.root) as folder:
+                    root = os.path.join(folder, "install")
+                    os.makedirs(root)
+                    self.app = os.path.join(root, "data", "apps", "demo")
+                    os.makedirs(self.app)
+                    self.repo = os.path.join(self.app, "repo")
+                    self.working = os.path.join(self.app, "working")
+                    (self.make_old_layout if old_layout else self.make_bare_layout)()
+                    write(os.path.join(root, "demo.exe"), "")
+                    source = os.path.dirname(os.path.dirname(pyappify.__file__))
+                    env = {key: value for key, value in os.environ.items() if not key.startswith("PYAPPIFY_")}
+                    env["PYTHONPATH"] = source
+                    script = (
+                        "import json, pyappify;"
+                        "print(json.dumps([pyappify.app_version, pyappify.app_starting_version,"
+                        " pyappify.app_ref, pyappify.updates.uses_launcher(),"
+                        " pyappify.get_version_list(timeout=5)]))"
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-c", script], cwd=self.working, env=env,
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    version, starting, ref, uses_launcher, versions = json.loads(result.stdout)
+                    self.assertEqual(("v1.0.0", "v1.0.0", None, True), (version, starting, ref, uses_launcher))
+                    self.assertEqual(["v1.1.0", "v1.0.0"], [v["version"] for v in versions])
+                    self.assertEqual("1.0.0\n", read(os.path.join(self.working, "app.txt")))
+                    self.assertEqual(not old_layout, standalone.is_bare_repo(self.repo))
+
+    def test_direct_start_without_repo_reports_repository_error(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            with mock.patch.dict(os.environ, {"PYAPPIFY_REPO_PATH": folder}), \
+                    mock.patch.object(pyappify, "pyappify_version", None), \
+                    mock.patch.object(pyappify, "pyappify_executable", os.path.join(folder, "demo.exe")), \
+                    mock.patch.object(pyappify.launcher, "_run_launcher_api") as run:
+                with self.assertRaisesRegex(standalone.StandaloneUpdateError, "not inside a git checkout"):
+                    pyappify.get_version_list()
+                run.assert_not_called()
+
+    def test_reading_version_does_not_recover_interrupted_install(self):
+        self.make_old_layout()
+        staged = os.path.join(self.app, "repo.git.migrating")
+        os.rename(os.path.join(self.repo, ".git"), staged)
+
+        self.assertEqual((None, None), standalone.detect_app_checkout(self.working))
+        with mock.patch.object(standalone.os, "getcwd", return_value=self.working):
+            with self.assertRaisesRegex(standalone.StandaloneUpdateError, "migration"):
+                standalone.get_version_list()
+        self.assertTrue(os.path.isdir(staged))
+        self.assertFalse(standalone.is_bare_repo(self.repo))
+
+    def test_version_listing_does_not_create_missing_work_tree(self):
+        git(self.root, "clone", "-q", "--bare", self.remote, self.repo)
+        with mock.patch.dict(os.environ, {"PYAPPIFY_REPO_PATH": self.repo}):
+            self.assertEqual(("v1.1.0", None), standalone.detect_app_checkout(self.app))
+            versions = standalone.get_version_list(timeout=5)
+        self.assertEqual(["v1.1.0", "v1.0.0"], [v["version"] for v in versions])
+        self.assertEqual(["repo"], os.listdir(self.app))
+
+    def test_version_listing_never_checks_out_the_application(self):
+        self.make_bare_layout()
+        self.add_app_files()
+        write(os.path.join(self.working, "app.txt"), "local edit")
+        self.add_remote_release("v1.2.0")
+        with standalone.open_repo(self.repo) as repo:
+            head_before = repo.head()
+
+        def snapshot():
+            return {
+                os.path.relpath(path, self.working): (read(path), os.stat(path).st_mtime_ns)
+                for directory, _, names in os.walk(self.working)
+                for path in (os.path.join(directory, name) for name in names)
+            }
+
+        before = snapshot()
+        versions = standalone.get_version_list(repo_path=self.repo, timeout=5)
+        self.assertEqual("v1.2.0", versions[0]["version"])
+        self.assertIn("v1.2.0", self.layout_tags())
+        self.assertEqual(before, snapshot())
+        with standalone.open_repo(self.repo) as repo:
+            self.assertEqual(head_before, repo.head())
+
     def test_update_request_uses_a_state_dir_outside_repo(self):
         self.make_bare_layout()
         write(os.path.join(self.working, "app.txt"), "edited by the app\n")

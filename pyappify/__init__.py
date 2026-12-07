@@ -26,6 +26,7 @@ from .app_config import (
     update_app_config,
 )
 from ._process import bring_window_to_front_by_pid, minimize_window_by_pid
+from ._state import started_by_launcher as _started_by_launcher
 from .launcher import (
     find_pyappify_executable,
     hide_pyappify,
@@ -59,8 +60,8 @@ except (ValueError, TypeError):
 
 pyappify_executable = find_pyappify_executable()
 
-if app_version is None and not pyappify_version and not pyappify_executable:
-    # Running from a git clone without the launcher: use the version tag at HEAD.
+if app_version is None and not _started_by_launcher():
+    # A direct start may still have a launcher-installed repository beside working/.
     from .standalone import detect_app_checkout
 
     app_version, app_ref = detect_app_checkout()

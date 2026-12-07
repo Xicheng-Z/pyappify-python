@@ -1,14 +1,14 @@
 """Listing app versions and updating the app to one of them.
 
-With the PyAppify launcher present, requests go to the launcher. Without it
-(the app runs from a plain git clone), the standalone Dulwich backend in
-:mod:`pyappify.standalone` handles them.
+Version checks use the launcher API only for a launcher-started process.
+Direct starts use the standalone Dulwich backend to list versions from the
+app's repository. Applying updates retains the existing launcher routing.
 """
 import os
 
 from . import _process, launcher, standalone, pip_index
 from .pip_index import PIP_INDEX_URLS
-from ._state import pkg
+from ._state import pkg, started_by_launcher
 from .versions import is_supported_pyappify_version
 
 
@@ -18,8 +18,7 @@ def _is_python_test():
 
 def uses_launcher():
     """Return whether the app was started by, or ships with, the PyAppify launcher."""
-    state = pkg()
-    return bool(state.pyappify_version or state.pyappify_executable)
+    return started_by_launcher() or bool(pkg().pyappify_executable)
 
 
 def is_local_checkout():
@@ -44,7 +43,9 @@ def get_version_list(
     if not isinstance(release_only, bool):
         raise TypeError("release_only must be a boolean")
 
-    if uses_launcher():
+    if started_by_launcher():
+        # The version is an API compatibility check, not an executable probe.
+        # _run_launcher_api still resolves the executable and reports launch errors.
         pyappify_version = pkg().pyappify_version
         if not is_supported_pyappify_version(pyappify_version):
             raise RuntimeError(

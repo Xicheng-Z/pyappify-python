@@ -19,16 +19,49 @@ class TestLauncherApi(unittest.TestCase):
         pyappify.pyappify_executable = self.old_executable
         pyappify.pyappify_version = self.old_pyappify_version
 
-    def test_get_version_list_rejects_missing_pyappify_version_without_calling_launcher(self):
+    def test_direct_start_uses_standalone_for_listing_but_not_installing(self):
         pyappify.pyappify_version = None
         pyappify.pyappify_executable = os.path.abspath("pyappify.exe")
-        with mock.patch.object(pyappify.launcher, "_run_launcher_api") as run:
-            with self.assertRaisesRegex(
-                RuntimeError, r"does not support checking for updates.*None"
-            ):
-                pyappify.get_version_list()
+        exit_event = threading.Event()
+        expected = [{"version": "v2.0.0"}]
+        with mock.patch.object(pyappify.standalone, "get_version_list", return_value=expected) as versions, \
+                mock.patch.object(pyappify.standalone, "update_to_version") as update, \
+                mock.patch.object(pyappify.launcher, "_run_launcher_api", return_value={"updated": True}) as run:
+            self.assertTrue(pyappify.updates.uses_launcher())
+            self.assertEqual(expected, pyappify.get_version_list(4, False, 8, exit_event))
+            versions.assert_called_once_with(4, False, timeout=8, exit_event=exit_event)
+            run.assert_not_called()
 
+            self.assertEqual({"updated": True}, pyappify.update_to_version("v2.0.0", 8, exit_event))
+            run.assert_called_once_with(["--update-to-version", "v2.0.0"], timeout=8, exit_event=exit_event)
+            update.assert_not_called()
+
+    def test_cancel_before_direct_start_repository_lookup(self):
+        pyappify.pyappify_version = None
+        pyappify.pyappify_executable = os.path.abspath("pyappify.exe")
+        event = threading.Event()
+        event.set()
+        with mock.patch.object(pyappify.standalone, "find_repo_path") as find_repo, \
+                mock.patch.object(pyappify.launcher, "_run_launcher_api") as run:
+            with self.assertRaises(InterruptedError):
+                pyappify.get_version_list(exit_event=event)
+        find_repo.assert_not_called()
         run.assert_not_called()
+
+    def test_direct_start_keeps_launcher_pip_guard(self):
+        pyappify.pyappify_version = None
+        pyappify.pyappify_executable = os.path.abspath("pyappify.exe")
+        with mock.patch.dict(os.environ, {"PYAPPIFY_PIP_INDEX_API": "0"}), \
+                mock.patch.object(pyappify.launcher, "_run_launcher_api") as run, \
+                mock.patch.object(pyappify.pip_index, "read_url") as read, \
+                mock.patch.object(pyappify.pip_index, "write_url") as write:
+            with self.assertRaisesRegex(RuntimeError, "does not support choosing the pip index"):
+                pyappify.get_pip_index_config()
+            with self.assertRaisesRegex(RuntimeError, "does not support choosing the pip index"):
+                pyappify.set_pip_index_url("")
+        run.assert_not_called()
+        read.assert_not_called()
+        write.assert_not_called()
 
     def test_get_version_list_rejects_old_pyappify_version_without_calling_launcher(self):
         pyappify.pyappify_version = "v1.2.1"

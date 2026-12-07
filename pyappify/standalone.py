@@ -1,10 +1,10 @@
 """Updating a git checkout of the app without the PyAppify launcher.
 
-Used when no launcher executable was found and ``PYAPPIFY_VERSION`` is not
-set. Versions are the checkout's version tags, the same ones the launcher
-uses (see :mod:`pyappify.versions`); without any, the most recent commits of
-the default branch, named by short hash (``KIND_COMMIT``). Git access goes through Dulwich, so git itself does not need to be
-installed (``pip install "pyappify[standalone]"``).
+Used for version checks when ``PYAPPIFY_VERSION`` is not set, and for applying
+updates in a checkout without a launcher. Versions are the checkout's version
+tags (see :mod:`pyappify.versions`) or, without tags, recent default branch
+commits named by short hash (``KIND_COMMIT``). Git access goes through Dulwich
+(``pip install "pyappify[standalone]"``).
 
 Two layouts are supported:
 
@@ -134,12 +134,13 @@ def _dulwich():
 # --- repository access ----------------------------------------------------
 
 
-def find_repo_path(start_dir=None, environ=None):
+def find_repo_path(start_dir=None, environ=None, *, recover_interrupted_layout=True):
     """Return the app's repository: a plain checkout's root, or ``<app>/repo``.
 
     ``PYAPPIFY_REPO_PATH`` overrides the search upward from ``start_dir`` (the
     current directory by default). A ``working`` folder with a ``repo`` folder
-    next to it is the launcher's layout.
+    next to it is the launcher's layout. Version queries disable interrupted
+    migration recovery to avoid changing that layout.
     """
     environ = os.environ if environ is None else environ
     dulwich = _dulwich()
@@ -148,7 +149,7 @@ def find_repo_path(start_dir=None, environ=None):
     if configured and is_launcher_layout(configured):
         return os.path.abspath(configured)
     if not configured:
-        layout_repo = find_launcher_layout(start)
+        layout_repo = find_launcher_layout(start, recover_interrupted_layout=recover_interrupted_layout)
         if layout_repo:
             return layout_repo
     try:
@@ -167,7 +168,7 @@ def find_repo_path(start_dir=None, environ=None):
         repo.close()
 
 
-def find_launcher_layout(start_dir):
+def find_launcher_layout(start_dir, *, recover_interrupted_layout=True):
     """Return ``<app>/repo`` when ``start_dir`` is inside ``<app>/working``, else None."""
     path = os.path.abspath(start_dir)
     while True:
@@ -175,6 +176,11 @@ def find_launcher_layout(start_dir):
             base = os.path.dirname(path)
             repo_path = os.path.join(base, REPO_DIR_NAME)
             if os.path.isdir(os.path.join(base, MIGRATING_GIT_DIR_NAME)):
+                if not recover_interrupted_layout:
+                    raise StandaloneUpdateError(
+                        "The PyAppify repository migration is incomplete. "
+                        "Finish the update before checking versions."
+                    )
                 # A migration was interrupted; finishing it restores ``repo``.
                 migrate_to_bare_layout(repo_path)
             if is_launcher_layout(repo_path):
@@ -219,10 +225,10 @@ def app_files_dir(repo_path):
 
 
 @contextmanager
-def open_repo(repo_path):
-    """Open a repository; a bare launcher ``repo`` gets ``working`` as its work tree."""
+def open_repo(repo_path, *, with_work_tree=True):
+    """Open Git data, attaching the managed work tree only when requested."""
     dulwich = _dulwich()
-    if is_launcher_layout(repo_path) and is_bare_repo(repo_path):
+    if with_work_tree and is_launcher_layout(repo_path) and is_bare_repo(repo_path):
         work_tree = work_tree_for(repo_path)
         os.makedirs(work_tree, exist_ok=True)
         repo = dulwich.Repo(controldir=repo_path, worktree=work_tree)
@@ -774,7 +780,7 @@ def fetch_tags(repo_path, progress=None):
     none is deleted, whatever ``keep_releases`` says.
     """
     managed = is_launcher_layout(repo_path)
-    with open_repo(repo_path) as repo:
+    with open_repo(repo_path, with_work_tree=False) as repo:
         client, remote_path = _remote_client(repo)
 
         def is_tag(ref, sha):
@@ -838,7 +844,7 @@ def fetch_branches(repo_path, pull_numbers=(), prune_pulls=False, progress=None)
     every other pull request. Local branches are never touched. Returns the
     default branch's name, or None if the remote does not tell.
     """
-    with open_repo(repo_path) as repo:
+    with open_repo(repo_path, with_work_tree=False) as repo:
         client, remote_path = _remote_client(repo)
         pull_refs = {REMOTE_PULL_REF % number: number for number in pull_numbers}
         fallback_refs = [
@@ -978,7 +984,7 @@ def _fetch_branches_logged(repo_path, timeout, exit_event, pull_numbers=None):
     def fetch():
         if pull_numbers is None:
             try:
-                with open_repo(repo_path) as repo:
+                with open_repo(repo_path, with_work_tree=False) as repo:
                     url = remote_url(repo)
                 pulls = list_pull_requests(url)
             except Exception as error:
@@ -1266,7 +1272,7 @@ def fetch_default_branch(repo_path, progress=None):
     also to the ref the launcher reads it from."""
     branch = fetch_branches(repo_path, progress=progress)
     if branch:
-        with open_repo(repo_path) as repo:
+        with open_repo(repo_path, with_work_tree=False) as repo:
             tip = _ref(repo, REMOTE_BRANCH_PREFIX + branch.encode("utf-8"))
             if tip is not None:
                 set_ref(repo, LAUNCHER_DEFAULT_BRANCH_REF, tip)
@@ -1287,7 +1293,7 @@ def list_versions(repo_path, number_versions, release_only, pulls=(), language=N
     every launcher language.
     """
     language = language or i18n.resolve_language()
-    with open_repo(repo_path) as repo:
+    with open_repo(repo_path, with_work_tree=False) as repo:
         tags_by_commit = version_tags_by_commit(repo)
         versions = []
         if not release_only and not is_launcher_layout(repo_path):
@@ -1437,8 +1443,9 @@ def requirements_at(repo, commit_id, profile_name=None):
 def detect_app_checkout(start_dir=None):
     """Return the checkout's version and plain-clone ref label, or None values."""
     try:
-        repo_path = find_repo_path(start_dir)
-        with open_repo(repo_path) as repo:
+        repo_path = find_repo_path(start_dir, recover_interrupted_layout=False)
+        # Metadata does not require a work tree (nor creating one).
+        with open_repo(repo_path, with_work_tree=False) as repo:
             version = head_version(repo)
             ref = None if is_launcher_layout(repo_path) else head_ref(repo)
             return version, ref
@@ -1479,9 +1486,10 @@ def get_version_list(
     number_versions=10, release_only=True, timeout=120, exit_event=None, repo_path=None,
     language=None,
 ):
-    repo_path = repo_path or find_repo_path()
+    _process._raise_if_exit_requested(exit_event)
+    repo_path = repo_path or find_repo_path(recover_interrupted_layout=False)
     _fetch_tags_logged(repo_path, timeout, exit_event)
-    with open_repo(repo_path) as repo:
+    with open_repo(repo_path, with_work_tree=False) as repo:
         has_version_tags = bool(local_version_tags(repo))
     if not has_version_tags:
         _process._raise_if_exit_requested(exit_event)

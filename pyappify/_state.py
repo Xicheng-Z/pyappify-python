@@ -15,6 +15,11 @@ def pkg():
     return sys.modules[__package__]
 
 
+def started_by_launcher():
+    """The launcher supplied its version to this process, independently of file discovery."""
+    return bool(pkg().pyappify_version)
+
+
 def get_logger():
     """Return the logger assigned to ``pyappify.logger`` or a console logger."""
     global _console_logger

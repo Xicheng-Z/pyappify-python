@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from . import _process
+from . import _process, package_range
 from ._state import get_logger
 from .versions import is_greater_version, is_release_version, sort_version_tags
 
@@ -460,13 +460,9 @@ def _http_versions(source, package, release_only, timeout):
 
 
 def _mirrorchyan_versions(source, package, current, app_dir, timeout):
-    try:
-        data = _mirrorchyan_query(source, package, current, _cdk(app_dir), timeout)
-    except MirrorChyanError as error:
-        if error.code not in MIRRORCHYAN_CDK_ERRORS:
-            raise
-        get_logger().warning("pyappify: %s; checking the version without the CDK", error)
-        data = _mirrorchyan_query(source, package, current, "", timeout)
+    # Without the CDK: a query with it hands out a download link, which counts
+    # against the CDK's daily downloads, and the version and notes need none.
+    data = _mirrorchyan_query(source, package, current, "", timeout)
     return {data["version_name"]: _note_lines(data.get("release_note"))}
 
 
@@ -515,8 +511,16 @@ def _index_location(source, package, version):
     return url, url.rsplit("/", 1)[0]
 
 
+# Order of package kinds to try: a prebuilt incremental package, one read
+# from the full package with range requests, then the full package.
+_KIND_ORDER = {"incremental": 0, "ranged": 1, "full": 2}
+
+
 def _package_plan(app_dir, package, version, timeout):
-    """[(url, sha256, kind, notes)] to try for ``version``, best first."""
+    """[(url, sha256, kind, source, size)] to try for ``version``, best first.
+
+    ``ranged`` items name a full package to read the changed files from with
+    range requests (:mod:`pyappify.package_range`)."""
     current = package.get("version")
     plan = []
     notes = []
@@ -530,8 +534,12 @@ def _package_plan(app_dir, package, version, timeout):
                 data = _mirrorchyan_query(source, package, current, cdk, timeout)
                 if data["version_name"] != version or not data.get("url"):
                     continue
-                kind = "incremental" if data.get("update_type") == "incremental" else "full"
-                plan.append((data["url"], data.get("sha256"), kind, "mirrorchyan"))
+                if data.get("update_type") == "incremental":
+                    plan.append((data["url"], data.get("sha256"), "incremental", "mirrorchyan", data.get("filesize")))
+                else:
+                    # MirrorChyan's links are valid for a while and answer range requests.
+                    plan.append((data["url"], None, "ranged", "mirrorchyan", data.get("filesize")))
+                    plan.append((data["url"], data.get("sha256"), "full", "mirrorchyan", data.get("filesize")))
                 notes = notes or _note_lines(data.get("release_note"))
                 continue
             index_url, base = _index_location(source, package, version)
@@ -542,18 +550,21 @@ def _package_plan(app_dir, package, version, timeout):
             notes = notes or _note_lines(index.get("notes"))
             delta = next((item for item in index.get("deltas") or [] if item.get("from") == current), None)
             if delta:
-                plan.append((_join_url(base, delta["file"]), delta.get("sha256"), "incremental", source["type"]))
+                plan.append((_join_url(base, delta["file"]), delta.get("sha256"), "incremental", source["type"],
+                             delta.get("size")))
             full = index.get("full") or {}
             if full.get("file"):
-                plan.append((_join_url(base, full["file"]), full.get("sha256"), "full", source["type"]))
+                full_url = _join_url(base, full["file"])
+                plan.append((full_url, None, "ranged", source["type"], full.get("size")))
+                plan.append((full_url, full.get("sha256"), "full", source["type"], full.get("size")))
         except MirrorChyanError as error:
             errors.append(str(error))
         except (PackageUpdateError, urllib.error.URLError, OSError, ValueError, KeyError) as error:
             errors.append("{}: {}".format(source["type"], error))
     if not plan:
         raise PackageUpdateError("No update package for {} ({})".format(version, "; ".join(errors) or "no source"))
-    # All incremental packages first, then the full ones.
-    plan.sort(key=lambda item: item[2] != "incremental")
+    # Incremental packages from every source first, then the full ones.
+    plan.sort(key=lambda item: _KIND_ORDER[item[2]])
     return plan, notes
 
 
@@ -608,22 +619,38 @@ def update_to_version(version, timeout=300, exit_event=None, language=None, star
     chosen = None
     full_fallback = None
     errors = []
-    for url, sha256, kind, source in plan:
+    for url, sha256, kind, source, size in plan:
         _process._raise_if_exit_requested(exit_event)
         if chosen is not None:
             if kind == "full":
                 full_fallback = {"url": url, "sha256": sha256}
                 break
             continue
-        target = os.path.join(update_dir, "{}.zip".format(kind))
-        try:
-            log.info("pyappify downloading the %s package of %s from %s", kind, version, source)
-            _download(url, target, sha256, timeout, exit_event, log)
-        except InterruptedError:
-            raise
-        except (PackageUpdateError, urllib.error.URLError, OSError) as error:
-            errors.append("{} {}: {}".format(source, kind, error))
-            continue
+        if kind == "ranged":
+            target = os.path.join(update_dir, "incremental.zip")
+            try:
+                log.info("pyappify reading the changed files of %s from the full package at %s", version, source)
+                result = package_range.build_incremental(url, size, package, version, target, timeout,
+                                                         _user_agent(), exit_event, log)
+                log.info("pyappify fetched %.1f MB in %d requests instead of the full package",
+                         result["fetched"] / 1024 ** 2, result["requests"])
+            except InterruptedError:
+                raise
+            except (package_range.RangeError, urllib.error.URLError, OSError, ValueError) as error:
+                log.info("pyappify will download the full package: %s", error)
+                errors.append("{} ranged: {}".format(source, error))
+                continue
+            kind = "incremental"
+        else:
+            target = os.path.join(update_dir, "{}.zip".format(kind))
+            try:
+                log.info("pyappify downloading the %s package of %s from %s", kind, version, source)
+                _download(url, target, sha256, timeout, exit_event, log)
+            except InterruptedError:
+                raise
+            except (PackageUpdateError, urllib.error.URLError, OSError) as error:
+                errors.append("{} {}: {}".format(source, kind, error))
+                continue
         if kind == "incremental" and not _fits_installed(app_dir, package, target):
             errors.append("incremental package does not fit the installed files")
             continue

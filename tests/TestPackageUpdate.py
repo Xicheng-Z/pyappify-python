@@ -11,7 +11,7 @@ import unittest
 import zipfile
 from unittest import mock
 
-from pyappify import package_apply, package_update
+from pyappify import package_apply, package_range, package_update
 
 LOG = logging.getLogger("test-package-update")
 
@@ -191,9 +191,49 @@ class _Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+class _Ranged(_Quiet):
+    """Answers ``Range: bytes=a-b`` like GitHub and MirrorChyan do, and counts requests."""
+
+    requests = []
+
+    def do_GET(self):
+        header = self.headers.get("Range")
+        path = self.translate_path(self.path)
+        if not header or not os.path.isfile(path):
+            return super().do_GET()
+        start, end = (int(part) for part in header.split("=", 1)[1].split("-"))
+        with open(path, "rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            end = min(end, size - 1)
+            source.seek(start)
+            data = source.read(end - start + 1)
+        type(self).requests.append((start, end))
+        self.send_response(206)
+        self.send_header("Content-Range", "bytes {}-{}/{}".format(start, end, size))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class TestRanges(unittest.TestCase):
+    def test_merge_spans(self):
+        self.assertEqual(package_range.merge_spans([(0, 10), (20, 30), (10 ** 6, 10 ** 6 + 5)], gap=100),
+                         [(0, 30), (10 ** 6, 10 ** 6 + 5)])
+        spans = [(index * 1000, index * 1000 + 10) for index in range(100)]
+        self.assertLessEqual(len(package_range.merge_spans(spans, gap=1, max_requests=10)), 10)
+
+    def test_diff_files(self):
+        old = {"a/x.py": {"sha256": "1"}, "a/b/y.py": {"sha256": "2"}, "keep.txt": {"sha256": "3"}}
+        new = {"a/x.py": {"sha256": "9"}, "c/z.py": {"sha256": "4"}, "keep.txt": {"sha256": "3"}}
+        self.assertEqual(package_range.diff_files(old, new), {
+            "added": ["c/z.py"], "modified": ["a/x.py"], "deleted": ["a/b/y.py"],
+            "added_dir": ["c"], "deleted_dir": ["a/b"]})
+
+
 class TestClient(PackageTestCase):
-    def serve(self):
-        handler = functools.partial(_Quiet, directory=self.dist)
+    def serve(self, ranges=False):
+        _Ranged.requests = []
+        handler = functools.partial(_Ranged if ranges else _Quiet, directory=self.dist)
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -203,7 +243,7 @@ class TestClient(PackageTestCase):
     def publish(self, deltas=True):
         full = full_zip(os.path.join(self.dist, "full.zip"), "v1.1.0", V2)
         index = {"version": "v1.1.0", "notes": "- Faster\n- Fixed", "deltas": [],
-                 "full": {"file": "full.zip", "sha256": _sha_file(full)}}
+                 "full": {"file": "full.zip", "sha256": _sha_file(full), "size": os.path.getsize(full)}}
         if deltas:
             delta = delta_zip(os.path.join(self.dist, "delta.zip"), "v1.1.0", V1, V2)
             index["deltas"].append({"from": "v1.0.0", "file": "delta.zip", "sha256": _sha_file(delta)})
@@ -302,7 +342,8 @@ class TestClient(PackageTestCase):
 
         with mock.patch.object(package_update, "_mirrorchyan_query", side_effect=query):
             self.assertEqual(package_update.get_version_list()[0]["version"], "v1.1.0")
-        self.assertEqual(calls, ["bad", ""])
+        # Listing never sends the CDK: a query with it counts as a download.
+        self.assertEqual(calls, [""])
 
     def test_source_settings(self):
         self.use_sources([{"type": "github", "repo": "o/r"}, {"type": "mirrorchyan", "rid": "app"}])
@@ -351,6 +392,49 @@ class TestClient(PackageTestCase):
                          "https://mirrorchyan.com/zh/projects?rid=r&source=ok-script")
         self.assertEqual(package_update.mirrorchyan_purchase_url("r", language="en_US"),
                          "https://mirrorchyan.com/en/projects?rid=r")
+
+    def test_reads_changed_files_from_the_full_package_with_ranges(self):
+        # An unchanged file larger than the index request, first in the zip.
+        big = os.urandom(6 * 1024 * 1024)
+        write_files(self.app, {"python/big.dll": big})
+        global V1, V2
+        old_v1, old_v2 = V1, V2
+        V1, V2 = dict({"python/big.dll": big}, **V1), dict({"python/big.dll": big}, **V2)
+        self.addCleanup(lambda: globals().update(V1=old_v1, V2=old_v2))
+        self.publish(deltas=False)
+        self.use_sources([{"type": "http", "url": self.serve(ranges=True)}])
+        result = self.update()
+        self.assertEqual(result["package"], "incremental")
+        self.assert_v2()
+        fetched = sum(end - start + 1 for start, end in _Ranged.requests)
+        self.assertLess(fetched, len(big) // 2)
+        self.assertLessEqual(len(_Ranged.requests), 4)
+
+    def test_server_without_ranges_gets_the_full_package(self):
+        self.publish(deltas=False)
+        self.use_sources([{"type": "http", "url": self.serve()}])
+        self.assertEqual(self.update()["package"], "full")
+        self.assert_v2()
+
+    def test_prebuilt_incremental_package_comes_first(self):
+        self.publish()
+        self.use_sources([{"type": "http", "url": self.serve(ranges=True)}])
+        self.assertEqual(self.update()["package"], "incremental")
+        self.assertEqual(_Ranged.requests, [])
+        self.assert_v2()
+
+    def test_mirrorchyan_full_package_is_read_with_ranges(self):
+        self.publish(deltas=False)
+        base = self.serve(ranges=True)
+        self.use_sources([{"type": "mirrorchyan", "rid": "app"}])
+        package_update.set_mirrorchyan_cdk("secret-cdk")
+        full = os.path.join(self.dist, "full.zip")
+        answer = {"version_name": "v1.1.0", "release_note": "", "update_type": "full", "url": base + "full.zip",
+                  "sha256": _sha_file(full), "filesize": os.path.getsize(full)}
+        with mock.patch.object(package_update, "_mirrorchyan_query", return_value=answer):
+            self.assertEqual(self.update()["package"], "incremental")
+        self.assertTrue(_Ranged.requests)
+        self.assert_v2()
 
     def test_finds_app_dir_from_bundled_python(self):
         executable = os.path.join(self.app, "python", "pythonw.exe")

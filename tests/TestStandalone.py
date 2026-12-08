@@ -129,6 +129,26 @@ class TestProfileParsing(unittest.TestCase):
         self.assertEqual("--no-deps", profiles[0]["pip_args"])
         self.assertEqual({"name": "Global", "main_script": "main.py"}, profiles[1])
 
+    def test_skips_mappings_nested_in_profiles(self):
+        text = "\n".join([
+            "name: app",
+            "profiles:",
+            "  - name: China",
+            "    main_script: main.py",
+            "    update: # sources",
+            "      sources:",
+            "        - type: mirrorchyan",
+            "          rid: app",
+            "    use_pythonw: true",
+            "  - name: Global",
+            "    requirements: requirements.txt",
+        ])
+        profiles = standalone._parse_app_config_without_yaml(text)["profiles"]
+        self.assertEqual(["China", "Global"], [profile["name"] for profile in profiles])
+        self.assertEqual("true", profiles[0]["use_pythonw"])
+        self.assertNotIn("rid", profiles[0])
+        self.assertNotIn("type", profiles[0])
+
 
 @unittest.skipUnless(HAVE_DULWICH and HAVE_GIT, "requires dulwich and git")
 class StandaloneRepoTestCase(unittest.TestCase):

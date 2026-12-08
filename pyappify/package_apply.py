@@ -8,14 +8,18 @@ from a copy of this file, in its own console window. It uses only the
 standard library and imports nothing from the app or from ``pyappify``, so it
 keeps working while it replaces the bundled Python's site-packages.
 
-An update package is a zip rooted at the app folder (``data/apps/<name>``):
+An update package is a zip laid out like the portable install: the app's
+files under ``data/apps/<name>/``, next to whatever the install root holds
+(the launcher cmds), which updates leave alone:
 
 - a **full** package holds every file of the version plus
-  ``pyappify-package.json`` (the version and the size and sha256 of each file);
+  ``data/apps/<name>/pyappify-package.json`` (the version and the size and
+  sha256 of each file, relative to the app folder);
 - an **incremental** package holds the added and modified files, the new
-  ``pyappify-package.json`` and a ``changes.json`` with ``added``,
-  ``modified``, ``deleted``, ``added_dir`` and ``deleted_dir``, in the format
-  of MirrorChyan's incremental packages, so theirs apply the same way.
+  ``pyappify-package.json`` and, at the zip's root, a ``changes.json`` with
+  ``added``, ``modified``, ``deleted``, ``added_dir`` and ``deleted_dir``
+  (paths from the zip's root), in the format of MirrorChyan's incremental
+  packages, so theirs apply the same way.
 
 Steps: wait for the app to exit (stopping it after a grace period), move every
 file the update replaces or deletes into a backup folder, write the new files,
@@ -68,15 +72,21 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def safe_relative(rel):
-    """``rel`` as a normalized relative path, or ApplyError if it leaves the app folder."""
+def safe_relative_path(rel):
+    """``rel`` as a normalized relative path, or ApplyError if it leaves its folder."""
     rel = str(rel).replace("\\", "/").strip("/")
     parts = [part for part in rel.split("/") if part not in ("", ".")]
     if not parts or any(part == ".." for part in parts) or ":" in parts[0]:
         raise ApplyError("Unsafe path in update package: {!r}".format(rel))
-    if parts[0] in PROTECTED_TOP_LEVEL:
-        raise ApplyError("Update package may not change {!r}".format(rel))
     return "/".join(parts)
+
+
+def safe_relative(rel):
+    """``rel`` as a normalized path in the app folder that an update may change."""
+    rel = safe_relative_path(rel)
+    if rel.split("/")[0] in PROTECTED_TOP_LEVEL:
+        raise ApplyError("Update package may not change {!r}".format(rel))
+    return rel
 
 
 def native(app_dir, rel):
@@ -254,16 +264,39 @@ class Transaction:
             _add_leftover(self.app_dir, self.backup_dir)
 
 
+def _zip_name(name):
+    return str(name).replace("\\", "/").strip("/")
+
+
+def app_prefix(names):
+    """``data/apps/<name>/``: the folder of the package's ``pyappify-package.json``."""
+    prefixes = {name[:-len(PACKAGE_FILE)] for name in map(_zip_name, names)
+                if name.endswith("/" + PACKAGE_FILE) and name.count("/") == 3 and name.startswith("data/apps/")}
+    if len(prefixes) != 1:
+        raise ApplyError("The update package has no data/apps/<name>/{}".format(PACKAGE_FILE))
+    return prefixes.pop()
+
+
+def app_relative(name, prefix):
+    """``name`` (from the zip's root) relative to the app folder, or None for a
+    file outside it or one an update never changes."""
+    name = _zip_name(name)
+    if not name.startswith(prefix):
+        return None
+    rel = safe_relative_path(name[len(prefix):])
+    return None if rel.split("/")[0] in PROTECTED_TOP_LEVEL else rel
+
+
 def _zip_members(zip_file):
-    """{relative path: ZipInfo} of the files in the package."""
+    """{path relative to the app folder: ZipInfo} of the app files in the package."""
+    prefix = app_prefix(info.filename for info in zip_file.infolist())
     members = {}
     for info in zip_file.infolist():
-        if info.is_dir():
+        if info.is_dir() or _zip_name(info.filename) == CHANGES_FILE:
             continue
-        name = info.filename.replace("\\", "/").strip("/")
-        if name == CHANGES_FILE:
-            continue
-        members[name] = info
+        rel = app_relative(info.filename, prefix)
+        if rel is not None:
+            members[rel] = info
     return members
 
 
@@ -273,16 +306,19 @@ def plan_changes(zip_file, old_package):
     if PACKAGE_FILE not in members:
         raise ApplyError("The update package has no {}".format(PACKAGE_FILE))
     new_package = json.loads(zip_file.read(members[PACKAGE_FILE]).decode("utf-8-sig"))
-    names = {info.filename.replace("\\", "/").strip("/") for info in zip_file.infolist()}
+    names = {_zip_name(info.filename) for info in zip_file.infolist()}
     if CHANGES_FILE in names:
+        prefix = app_prefix(names)
         changes = json.loads(zip_file.read(CHANGES_FILE).decode("utf-8-sig"))
-        writes = [safe_relative(rel) for rel in list(changes.get("added") or []) + list(changes.get("modified") or [])]
-        writes = [rel for rel in writes if rel in members]
+
+        def rels(key):
+            found = (app_relative(name, prefix) for name in changes.get(key) or [])
+            return [rel for rel in found if rel is not None]
+
+        writes = [rel for rel in rels("added") + rels("modified") if rel in members]
         if PACKAGE_FILE not in writes:
             writes.append(PACKAGE_FILE)
-        deletes = [safe_relative(rel) for rel in changes.get("deleted") or []]
-        deleted_dirs = [safe_relative(rel) for rel in changes.get("deleted_dir") or []]
-        return writes, deletes, deleted_dirs, new_package, True
+        return writes, rels("deleted"), rels("deleted_dir"), new_package, True
     writes = [safe_relative(rel) for rel in members]
     new_files = set(manifest_files(new_package))
     deletes = [safe_relative(rel) for rel in manifest_files(old_package) if rel not in new_files]

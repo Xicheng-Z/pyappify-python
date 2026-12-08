@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-from . import _process
+from . import _process, package_apply
 
 PACKAGE_FILE = "pyappify-package.json"
 CHANGES_FILE = "changes.json"
@@ -242,20 +242,23 @@ def build_incremental(url, size, old_package, version, target, timeout, user_age
             full = zipfile.ZipFile(remote)
         except zipfile.BadZipFile as error:
             raise RangeError("the full package is not a zip: {}".format(error)) from None
-        if PACKAGE_FILE not in full.NameToInfo:
-            raise RangeError("the full package has no {}".format(PACKAGE_FILE))
-        remote.prefetch(entry_spans(full, [PACKAGE_FILE]))
-        new_bytes = full.read(PACKAGE_FILE)
+        try:
+            prefix = package_apply.app_prefix(full.NameToInfo)
+        except package_apply.ApplyError as error:
+            raise RangeError(str(error)) from None
+        package_name = prefix + PACKAGE_FILE
+        remote.prefetch(entry_spans(full, [package_name]))
+        new_bytes = full.read(package_name)
         new_package = json.loads(new_bytes.decode("utf-8-sig"))
         if new_package.get("version") != version:
             raise RangeError("the full package holds {}, not {}".format(new_package.get("version"), version))
         new_files = new_package.get("files") or {}
         changes = diff_files(old_package.get("files") or {}, new_files)
         writes = changes["added"] + changes["modified"]
-        missing = [rel for rel in writes if rel not in full.NameToInfo]
+        missing = [rel for rel in writes if prefix + rel not in full.NameToInfo]
         if missing:
             raise RangeError("the full package lacks {}".format(missing[0]))
-        spans = merge_spans(entry_spans(full, writes))
+        spans = merge_spans(entry_spans(full, [prefix + rel for rel in writes]))
         needed = sum(end - start for start, end in spans)
         if needed > max_ratio * remote.size:
             raise TooLarge("{:.0f}% of the full package changed".format(100 * needed / remote.size))
@@ -270,10 +273,11 @@ def build_incremental(url, size, old_package, version, target, timeout, user_age
                 for rel in writes:
                     _process._raise_if_exit_requested(exit_event)
                     # zipfile checks each file's CRC as it reads it.
-                    with full.open(rel) as source, output.open(rel, "w", force_zip64=True) as sink:
+                    with full.open(prefix + rel) as source,                             output.open(prefix + rel, "w", force_zip64=True) as sink:
                         shutil.copyfileobj(source, sink, COPY_CHUNK)
-                output.writestr(PACKAGE_FILE, new_bytes)
-                output.writestr(CHANGES_FILE, json.dumps(changes, indent=2))
+                output.writestr(package_name, new_bytes)
+                output.writestr(CHANGES_FILE, json.dumps(
+                    {key: [prefix + rel for rel in rels] for key, rels in changes.items()}, indent=2))
             os.replace(partial, target)
         except BaseException:
             if os.path.exists(partial):

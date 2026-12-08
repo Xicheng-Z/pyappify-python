@@ -42,11 +42,18 @@ def meta(version, files, sources=None):
     }
 
 
+# Update packages are laid out like the portable install.
+PREFIX = "data/apps/app/"
+ROOT_FILES = {"app.cmd": b"@echo run", PREFIX + "app.json": b'{"new": 1}'}
+
+
 def full_zip(path, version, files, sources=None):
     with zipfile.ZipFile(path, "w") as archive:
         for rel, data in files.items():
-            archive.writestr(rel, data)
-        archive.writestr(package_apply.PACKAGE_FILE, json.dumps(meta(version, files, sources)))
+            archive.writestr(PREFIX + rel, data)
+        for name, data in ROOT_FILES.items():
+            archive.writestr(name, data)
+        archive.writestr(PREFIX + package_apply.PACKAGE_FILE, json.dumps(meta(version, files, sources)))
     return path
 
 
@@ -59,9 +66,13 @@ def delta_zip(path, version, old, new, sources=None):
     with zipfile.ZipFile(path, "w") as archive:
         for rel in changes["added"] + changes["modified"]:
             if rel in new:
-                archive.writestr(rel, new[rel])
-        archive.writestr(package_apply.PACKAGE_FILE, json.dumps(meta(version, new, sources)))
-        archive.writestr(package_apply.CHANGES_FILE, json.dumps(changes))
+                archive.writestr(PREFIX + rel, new[rel])
+        archive.writestr(PREFIX + package_apply.PACKAGE_FILE, json.dumps(meta(version, new, sources)))
+        # MirrorChyan's packages list root files too, and paths from the zip's root.
+        changes["modified"].append("app.cmd")
+        archive.writestr("app.cmd", b"@echo run")
+        archive.writestr(package_apply.CHANGES_FILE, json.dumps(
+            {key: [name if name == "app.cmd" else PREFIX + name for name in names] for key, names in changes.items()}))
     return path
 
 
@@ -105,6 +116,9 @@ class PackageTestCase(unittest.TestCase):
         # Files in neither version stay.
         self.assertEqual(self.read("working/configs/user.json"), b"{}")
         self.assertEqual(self.read("app.json"), b"{}")
+        # Root files of the package stay out of the app folder and the install root.
+        self.assertFalse(self.exists("app.cmd"))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "app.cmd")))
         self.assertEqual(package_update.installed_version(self.app), "v1.1.0")
 
 
@@ -157,7 +171,7 @@ class TestApply(PackageTestCase):
         with zipfile.ZipFile(path) as source, zipfile.ZipFile(broken, "w") as target:
             for info in source.infolist():
                 data = source.read(info)
-                target.writestr(info, b"corrupt" if info.filename == "working/main.py" else data)
+                target.writestr(info, b"corrupt" if info.filename == PREFIX + "working/main.py" else data)
         with self.assertRaises(package_apply.ApplyError):
             package_apply.apply_package(self.app, broken, LOG)
         for rel, data in V1.items():
@@ -168,11 +182,21 @@ class TestApply(PackageTestCase):
     def test_rejects_paths_outside_the_app(self):
         path = os.path.join(self.dist, "evil.zip")
         with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr(package_apply.PACKAGE_FILE, json.dumps(meta("v2", {})))
-            archive.writestr("../evil.txt", b"x")
+            archive.writestr(PREFIX + package_apply.PACKAGE_FILE, json.dumps(meta("v2", {})))
+            archive.writestr(PREFIX + "../evil.txt", b"x")
         with self.assertRaises(package_apply.ApplyError):
             package_apply.apply_package(self.app, path, LOG)
         self.assertFalse(os.path.exists(os.path.join(self.root, "data", "apps", "evil.txt")))
+
+    def test_rejects_a_package_without_the_app_folder(self):
+        path = os.path.join(self.dist, "flat.zip")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(package_apply.PACKAGE_FILE, json.dumps(meta("v1.1.0", V2)))
+            for rel, data in V2.items():
+                archive.writestr(rel, data)
+        with self.assertRaisesRegex(package_apply.ApplyError, "data/apps/<name>"):
+            package_apply.apply_package(self.app, path, LOG)
+        self.assertEqual(package_update.installed_version(self.app), "v1.0.0")
 
     def test_job_falls_back_to_full_package(self):
         write_files(self.app, {"working/main.py": b"edited"})

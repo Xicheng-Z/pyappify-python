@@ -309,9 +309,48 @@ class TestClient(PackageTestCase):
         self.assertEqual(package_update.get_update_sources()["selected"], "github")
         package_update.set_update_source("mirrorchyan")
         self.assertEqual(package_update.get_update_sources(),
-                         {"sources": ["github", "mirrorchyan"], "selected": "mirrorchyan", "has_mirrorchyan_cdk": False})
+                         {"sources": ["github", "mirrorchyan"], "selected": "mirrorchyan", "chosen": True,
+                          "has_mirrorchyan_cdk": False, "mirrorchyan_rid": "app"})
         with self.assertRaises(ValueError):
             package_update.set_update_source("http")
+
+    def test_app_rid_adds_mirrorchyan(self):
+        self.use_sources([{"type": "github", "repo": "o/r"}])
+        info = package_update.get_update_sources()
+        self.assertEqual((info["sources"], info["chosen"], info["mirrorchyan_rid"]), (["github"], False, None))
+        info = package_update.set_mirrorchyan_rid("my-rid")
+        self.assertEqual((info["sources"], info["selected"], info["mirrorchyan_rid"]),
+                         (["github", "mirrorchyan"], "github", "my-rid"))
+        package_update.set_update_source("mirrorchyan")
+        self.assertEqual(package_update.get_update_sources()["selected"], "mirrorchyan")
+        self.assertEqual(package_update.set_mirrorchyan_rid("")["sources"], ["github"])
+
+    def test_package_rid_wins_over_app_rid(self):
+        self.use_sources([{"type": "mirrorchyan", "rid": "packaged"}])
+        self.assertEqual(package_update.set_mirrorchyan_rid("other")["mirrorchyan_rid"], "packaged")
+
+    def test_check_mirrorchyan_cdk(self):
+        self.use_sources([{"type": "mirrorchyan", "rid": "app", "channel": "beta"}])
+        answer = {"version_name": "v1.1.0", "cdk_expired_time": 1900000000}
+        with mock.patch.object(package_update, "_mirrorchyan_query", return_value=answer) as query:
+            self.assertEqual(package_update.check_mirrorchyan_cdk(" good "),
+                             {"valid": True, "code": 0, "message": "", "expires_at": 1900000000})
+        source, _, current, cdk, _ = query.call_args[0]
+        self.assertEqual((source["rid"], source["channel"], current, cdk), ("app", "beta", "v1.0.0", "good"))
+        error = package_update.MirrorChyanError(7002, "MirrorChyan error 7002")
+        with mock.patch.object(package_update, "_mirrorchyan_query", side_effect=error):
+            result = package_update.check_mirrorchyan_cdk("bad")
+        self.assertEqual((result["valid"], result["code"]), (False, 7002))
+        with mock.patch.object(package_update, "_mirrorchyan_query",
+                               side_effect=package_update.PackageUpdateError("offline")):
+            with self.assertRaises(package_update.PackageUpdateError):
+                package_update.check_mirrorchyan_cdk("any")
+
+    def test_purchase_url(self):
+        self.assertEqual(package_update.mirrorchyan_purchase_url("r", "ok-script"),
+                         "https://mirrorchyan.com/zh/projects?rid=r&source=ok-script")
+        self.assertEqual(package_update.mirrorchyan_purchase_url("r", language="en_US"),
+                         "https://mirrorchyan.com/en/projects?rid=r")
 
     def test_finds_app_dir_from_bundled_python(self):
         executable = os.path.join(self.app, "python", "pythonw.exe")

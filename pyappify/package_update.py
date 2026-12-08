@@ -157,7 +157,9 @@ def _write_settings(app_dir, settings):
         json.dump(settings, target, indent=2)
 
 
-def _sources(package):
+def _sources(package, settings=None):
+    """The package's update sources, plus MirrorChyan when the app set its rid
+    (:func:`set_mirrorchyan_rid`) and the package lists none."""
     update = package.get("update") if isinstance(package.get("update"), dict) else {}
     sources = [dict(source) for source in update.get("sources") or [] if isinstance(source, dict)]
     for source in sources:
@@ -165,6 +167,9 @@ def _sources(package):
     sources = [source for source in sources if source["type"] in SOURCE_TYPES]
     if not sources and package.get("repository"):
         sources = [{"type": SOURCE_GITHUB}]
+    app_rid = (settings or {}).get("mirrorchyan_rid")
+    if app_rid and not any(source["type"] == SOURCE_MIRRORCHYAN for source in sources):
+        sources.append({"type": SOURCE_MIRRORCHYAN, "rid": app_rid})
     for source in sources:
         if source["type"] == SOURCE_GITHUB and not source.get("repo"):
             source["repo"] = package.get("repository")
@@ -184,18 +189,23 @@ def get_update_sources():
     """The configured sources, the selected one and whether a MirrorChyan CDK is set."""
     app_dir = find_app_dir()
     package = read_package(app_dir)
-    sources = _sources(package)
+    settings = _read_settings(app_dir)
+    sources = _sources(package, settings)
+    mirrorchyan = next((source for source in sources if source["type"] == SOURCE_MIRRORCHYAN), None)
     return {
         "sources": [source["type"] for source in sources],
         "selected": _ordered_sources(app_dir, sources)[0]["type"] if sources else None,
+        # Whether the user picked the source (set_update_source), e.g. on the app's first run.
+        "chosen": bool(settings.get("source")),
         "has_mirrorchyan_cdk": bool(_cdk(app_dir)),
+        "mirrorchyan_rid": mirrorchyan["rid"] if mirrorchyan else None,
     }
 
 
 def set_update_source(source_type):
     """Use ``source_type`` (github, http or mirrorchyan) first; empty restores the order."""
     app_dir = find_app_dir()
-    types = [source["type"] for source in _sources(read_package(app_dir))]
+    types = [source["type"] for source in _sources(read_package(app_dir), _read_settings(app_dir))]
     if source_type and source_type not in types:
         raise ValueError("Update source {!r} is not configured; choose from {}".format(source_type, types))
     settings = _read_settings(app_dir)
@@ -219,6 +229,64 @@ def set_mirrorchyan_cdk(cdk):
         settings.pop("mirrorchyan_cdk", None)
     _write_settings(app_dir, settings)
     return get_update_sources()
+
+
+def set_mirrorchyan_rid(rid):
+    """Offer MirrorChyan resource ``rid`` as a source when the package lists none;
+    empty removes it. For apps that know their rid themselves."""
+    if not isinstance(rid, str):
+        raise TypeError("rid must be a string")
+    app_dir = find_app_dir()
+    settings = _read_settings(app_dir)
+    if (settings.get("mirrorchyan_rid") or "") != rid.strip():
+        if rid.strip():
+            settings["mirrorchyan_rid"] = rid.strip()
+        else:
+            settings.pop("mirrorchyan_rid", None)
+        _write_settings(app_dir, settings)
+    return get_update_sources()
+
+
+def check_mirrorchyan_cdk(cdk, rid=None, timeout=10):
+    """Ask MirrorChyan whether ``cdk`` is valid for ``rid`` (default: the configured source).
+
+    Returns ``{"valid", "code", "message", "expires_at"}``: ``code`` is
+    MirrorChyan's (0 when valid), ``expires_at`` the CDK's expiry as a Unix
+    time when MirrorChyan gives it. Raises PackageUpdateError when MirrorChyan
+    cannot be reached. The CDK is never logged.
+    """
+    if not isinstance(cdk, str) or not cdk.strip():
+        raise ValueError("cdk must be a non-empty string")
+    if rid:
+        source, current = {"type": SOURCE_MIRRORCHYAN, "rid": rid}, installed_version()
+    else:
+        app_dir = find_app_dir()
+        package = read_package(app_dir)
+        source = next((item for item in _sources(package, _read_settings(app_dir))
+                       if item["type"] == SOURCE_MIRRORCHYAN), None)
+        if source is None:
+            raise PackageUpdateError("No MirrorChyan source is configured")
+        current = package.get("version")
+    try:
+        data = _mirrorchyan_query(source, {}, current, cdk.strip(), timeout)
+    except MirrorChyanError as error:
+        if error.code in MIRRORCHYAN_CDK_ERRORS:
+            return {"valid": False, "code": error.code, "message": MIRRORCHYAN_ERRORS.get(error.code, str(error)),
+                    "expires_at": None}
+        raise
+    expires = data.get("cdk_expired_time")
+    return {"valid": True, "code": 0, "message": "",
+            "expires_at": int(expires) if isinstance(expires, (int, float)) and expires else None}
+
+
+def mirrorchyan_purchase_url(rid, source=None, language=None):
+    """The MirrorChyan page where users buy a CDK for ``rid``; ``source`` tells
+    MirrorChyan where the buyer came from."""
+    page = "zh" if not language or str(language).lower().startswith("zh") else "en"
+    params = {"rid": rid}
+    if source:
+        params["source"] = source
+    return "https://mirrorchyan.com/{}/projects?{}".format(page, urllib.parse.urlencode(params))
 
 
 def _ordered_sources(app_dir, sources):
@@ -407,7 +475,7 @@ def get_version_list(number_versions=10, release_only=True, timeout=120, exit_ev
     app_dir = find_app_dir()
     package = read_package(app_dir)
     current = package.get("version")
-    sources = _ordered_sources(app_dir, _sources(package))
+    sources = _ordered_sources(app_dir, _sources(package, _read_settings(app_dir)))
     if not sources:
         raise PackageUpdateError("pyappify-package.json lists no update source")
     errors = []
@@ -453,7 +521,7 @@ def _package_plan(app_dir, package, version, timeout):
     plan = []
     notes = []
     errors = []
-    for source in _ordered_sources(app_dir, _sources(package)):
+    for source in _ordered_sources(app_dir, _sources(package, _read_settings(app_dir))):
         try:
             if source["type"] == SOURCE_MIRRORCHYAN:
                 cdk = _cdk(app_dir)

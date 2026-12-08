@@ -38,9 +38,12 @@ from .shortcut import create_shortcut, refresh_shortcuts
 from .updates import PIP_INDEX_URLS, get_pip_index_config, set_pip_index_url
 from .updates import get_version_list, get_versions, is_local_checkout, update_to_version
 from .package_update import (
+    check_mirrorchyan_cdk,
     get_update_sources,
     is_package_install,
+    mirrorchyan_purchase_url,
     set_mirrorchyan_cdk,
+    set_mirrorchyan_rid,
     set_update_source,
 )
 from .updater_ui import can_show_window as can_show_updater, open_updater

@@ -47,17 +47,23 @@ PREFIX = "data/apps/app/"
 ROOT_FILES = {"app.cmd": b"@echo run", PREFIX + "app.json": b'{"new": 1}'}
 
 
-def full_zip(path, version, files, sources=None):
+# The portable archive's layout: everything in one top folder.
+TOP = "app/"
+
+
+def full_zip(path, version, files, sources=None, top=""):
     with zipfile.ZipFile(path, "w") as archive:
         for rel, data in files.items():
-            archive.writestr(PREFIX + rel, data)
+            archive.writestr(top + PREFIX + rel, data)
         for name, data in ROOT_FILES.items():
-            archive.writestr(name, data)
-        archive.writestr(PREFIX + package_apply.PACKAGE_FILE, json.dumps(meta(version, files, sources)))
+            archive.writestr(top + name, data)
+        archive.writestr(top + PREFIX + package_apply.PACKAGE_FILE, json.dumps(meta(version, files, sources)))
     return path
 
 
-def delta_zip(path, version, old, new, sources=None):
+def delta_zip(path, version, old, new, sources=None, top="", changes_in_top=False):
+    """changes_in_top: changes.json in the top folder with paths from it, else at the
+    zip's root with paths from the root."""
     changes = {
         "added": sorted(rel for rel in new if rel not in old),
         "modified": sorted([rel for rel in new if rel in old and old[rel] != new[rel]] + [package_apply.PACKAGE_FILE]),
@@ -66,13 +72,15 @@ def delta_zip(path, version, old, new, sources=None):
     with zipfile.ZipFile(path, "w") as archive:
         for rel in changes["added"] + changes["modified"]:
             if rel in new:
-                archive.writestr(PREFIX + rel, new[rel])
-        archive.writestr(PREFIX + package_apply.PACKAGE_FILE, json.dumps(meta(version, new, sources)))
-        # MirrorChyan's packages list root files too, and paths from the zip's root.
+                archive.writestr(top + PREFIX + rel, new[rel])
+        archive.writestr(top + PREFIX + package_apply.PACKAGE_FILE, json.dumps(meta(version, new, sources)))
+        # MirrorChyan's packages list root files too.
         changes["modified"].append("app.cmd")
-        archive.writestr("app.cmd", b"@echo run")
-        archive.writestr(package_apply.CHANGES_FILE, json.dumps(
-            {key: [name if name == "app.cmd" else PREFIX + name for name in names] for key, names in changes.items()}))
+        archive.writestr(top + "app.cmd", b"@echo run")
+        base = "" if changes_in_top else top
+        listed = {key: [base + (name if name == "app.cmd" else PREFIX + name) for name in names]
+                  for key, names in changes.items()}
+        archive.writestr((top if changes_in_top else "") + package_apply.CHANGES_FILE, json.dumps(listed))
     return path
 
 
@@ -188,6 +196,19 @@ class TestApply(PackageTestCase):
             package_apply.apply_package(self.app, path, LOG)
         self.assertFalse(os.path.exists(os.path.join(self.root, "data", "apps", "evil.txt")))
 
+    def test_packages_in_a_top_folder(self):
+        for name, build in [
+            ("full", lambda path: full_zip(path, "v1.1.0", V2, top=TOP)),
+            ("delta, changes.json at the root", lambda path: delta_zip(path, "v1.1.0", V1, V2, top=TOP)),
+            ("delta, changes.json in the top folder",
+             lambda path: delta_zip(path, "v1.1.0", V1, V2, top=TOP, changes_in_top=True)),
+        ]:
+            with self.subTest(name):
+                self.setUp()
+                path = build(os.path.join(self.dist, "p.zip"))
+                package_apply.apply_package(self.app, path, LOG)
+                self.assert_v2()
+
     def test_rejects_a_package_without_the_app_folder(self):
         path = os.path.join(self.dist, "flat.zip")
         with zipfile.ZipFile(path, "w") as archive:
@@ -264,8 +285,8 @@ class TestClient(PackageTestCase):
         self.addCleanup(server.shutdown)
         return "http://127.0.0.1:{}/".format(server.server_address[1])
 
-    def publish(self, deltas=True):
-        full = full_zip(os.path.join(self.dist, "full.zip"), "v1.1.0", V2)
+    def publish(self, deltas=True, top=""):
+        full = full_zip(os.path.join(self.dist, "full.zip"), "v1.1.0", V2, top=top)
         index = {"version": "v1.1.0", "notes": "- Faster\n- Fixed", "deltas": [],
                  "full": {"file": "full.zip", "sha256": _sha_file(full), "size": os.path.getsize(full)}}
         if deltas:
@@ -433,6 +454,13 @@ class TestClient(PackageTestCase):
         fetched = sum(end - start + 1 for start, end in _Ranged.requests)
         self.assertLess(fetched, len(big) // 2)
         self.assertLessEqual(len(_Ranged.requests), 4)
+
+    def test_reads_changed_files_from_a_full_package_in_a_top_folder(self):
+        self.publish(deltas=False, top=TOP)
+        self.use_sources([{"type": "http", "url": self.serve(ranges=True)}])
+        self.assertEqual(self.update()["package"], "incremental")
+        self.assertTrue(_Ranged.requests)
+        self.assert_v2()
 
     def test_server_without_ranges_gets_the_full_package(self):
         self.publish(deltas=False)

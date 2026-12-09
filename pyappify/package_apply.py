@@ -10,16 +10,17 @@ keeps working while it replaces the bundled Python's site-packages.
 
 An update package is a zip laid out like the portable install: the app's
 files under ``data/apps/<name>/``, next to whatever the install root holds
-(the launcher cmds), which updates leave alone:
+(the launcher cmds), which updates leave alone. All of it may sit in one top
+folder (``<name>/data/apps/<name>/``), as in the portable archive:
 
 - a **full** package holds every file of the version plus
   ``data/apps/<name>/pyappify-package.json`` (the version and the size and
   sha256 of each file, relative to the app folder);
 - an **incremental** package holds the added and modified files, the new
-  ``pyappify-package.json`` and, at the zip's root, a ``changes.json`` with
-  ``added``, ``modified``, ``deleted``, ``added_dir`` and ``deleted_dir``
-  (paths from the zip's root), in the format of MirrorChyan's incremental
-  packages, so theirs apply the same way.
+  ``pyappify-package.json`` and a ``changes.json`` with ``added``,
+  ``modified``, ``deleted``, ``added_dir`` and ``deleted_dir``, in the format
+  of MirrorChyan's incremental packages, so theirs apply the same way. It sits
+  at the zip's root or in the top folder; its paths start at either.
 
 Steps: wait for the app to exit (stopping it after a grace period), move every
 file the update replaces or deletes into a backup folder, write the new files,
@@ -47,6 +48,9 @@ import zipfile
 
 PACKAGE_FILE = "pyappify-package.json"
 CHANGES_FILE = "changes.json"
+# 2: packages may wrap everything in one top folder. Build tools check this to
+# know the app can apply their packages.
+PACKAGE_LAYOUT = 2
 UPDATE_DIR = ".update"
 LEFTOVERS_FILE = "leftovers.json"
 LOG_FILE = "update.log"
@@ -268,31 +272,54 @@ def _zip_name(name):
     return str(name).replace("\\", "/").strip("/")
 
 
+def _is_package_file(name):
+    parts = name.split("/")
+    # data/apps/<name>/pyappify-package.json, optionally in one top folder.
+    return parts[-1] == PACKAGE_FILE and len(parts) in (4, 5) and parts[-4:-2] == ["data", "apps"]
+
+
 def app_prefix(names):
-    """``data/apps/<name>/``: the folder of the package's ``pyappify-package.json``."""
-    prefixes = {name[:-len(PACKAGE_FILE)] for name in map(_zip_name, names)
-                if name.endswith("/" + PACKAGE_FILE) and name.count("/") == 3 and name.startswith("data/apps/")}
+    """``data/apps/<name>/`` or ``<top>/data/apps/<name>/``: the folder of the
+    package's ``pyappify-package.json``."""
+    prefixes = {name[:-len(PACKAGE_FILE)] for name in map(_zip_name, names) if _is_package_file(name)}
     if len(prefixes) != 1:
         raise ApplyError("The update package has no data/apps/<name>/{}".format(PACKAGE_FILE))
     return prefixes.pop()
 
 
+def _top_folder(prefix):
+    """The top folder of ``prefix`` with its slash, or ''."""
+    return prefix.split("/", 1)[0] + "/" if prefix.count("/") == 4 else ""
+
+
 def app_relative(name, prefix):
-    """``name`` (from the zip's root) relative to the app folder, or None for a
-    file outside it or one an update never changes."""
+    """``name`` (from the zip's root, or from its top folder) relative to the app
+    folder, or None for a file outside it or one an update never changes."""
     name = _zip_name(name)
+    top = _top_folder(prefix)
+    if not name.startswith(prefix) and top and (top + name).startswith(prefix):
+        name = top + name
     if not name.startswith(prefix):
         return None
     rel = safe_relative_path(name[len(prefix):])
     return None if rel.split("/")[0] in PROTECTED_TOP_LEVEL else rel
 
 
+def _changes_name(names, prefix):
+    """Where the package's changes.json is: the zip's root or its top folder, else None."""
+    for name in (CHANGES_FILE, _top_folder(prefix) + CHANGES_FILE):
+        if name in names:
+            return name
+    return None
+
+
 def _zip_members(zip_file):
     """{path relative to the app folder: ZipInfo} of the app files in the package."""
     prefix = app_prefix(info.filename for info in zip_file.infolist())
+    changes = (CHANGES_FILE, _top_folder(prefix) + CHANGES_FILE)
     members = {}
     for info in zip_file.infolist():
-        if info.is_dir() or _zip_name(info.filename) == CHANGES_FILE:
+        if info.is_dir() or _zip_name(info.filename) in changes:
             continue
         rel = app_relative(info.filename, prefix)
         if rel is not None:
@@ -306,10 +333,11 @@ def plan_changes(zip_file, old_package):
     if PACKAGE_FILE not in members:
         raise ApplyError("The update package has no {}".format(PACKAGE_FILE))
     new_package = json.loads(zip_file.read(members[PACKAGE_FILE]).decode("utf-8-sig"))
-    names = {_zip_name(info.filename) for info in zip_file.infolist()}
-    if CHANGES_FILE in names:
-        prefix = app_prefix(names)
-        changes = json.loads(zip_file.read(CHANGES_FILE).decode("utf-8-sig"))
+    names = {_zip_name(info.filename): info for info in zip_file.infolist()}
+    prefix = app_prefix(names)
+    changes_name = _changes_name(names, prefix)
+    if changes_name:
+        changes = json.loads(zip_file.read(names[changes_name]).decode("utf-8-sig"))
 
         def rels(key):
             found = (app_relative(name, prefix) for name in changes.get(key) or [])

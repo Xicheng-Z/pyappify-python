@@ -581,6 +581,9 @@ class UpdaterWindow:
         self.job_path = job_path
         self.queue = queue.Queue()
         self.exit_event = threading.Event()
+        self._post_lock = threading.Lock()
+        self._workers = set()
+        self._ui_loggers = set()
         self.preferences = updater_ui.load_preferences()
         self.theme = Theme(root, self.preferences.get("theme", THEME_SYSTEM))
         self.language = i18n.resolve_language(self.preferences.get("language"))
@@ -615,6 +618,7 @@ class UpdaterWindow:
         self.list_log.setLevel(logging.INFO)
         self.list_log.propagate = False
         self.list_log.handlers[:] = [self.ui_handler]
+        self._ui_loggers.add(self.list_log)
         _state.pkg().logger = self.list_log
 
         root.title(self.tr("update"))
@@ -633,11 +637,15 @@ class UpdaterWindow:
     # -- threading --
 
     def post(self, callback, *args):
-        self.queue.put((callback, args))
+        with self._post_lock:
+            if not self.exit_event.is_set():
+                self.queue.put((callback, args))
 
     def _pump(self):
         try:
             for _ in range(500):
+                if self.exit_event.is_set():
+                    return
                 callback, args = self.queue.get_nowait()
                 try:
                     callback(*args)
@@ -645,9 +653,12 @@ class UpdaterWindow:
                     pass
         except queue.Empty:
             pass
-        self.root.after(30, self._pump)
+        if not self.exit_event.is_set():
+            self.root.after(30, self._pump)
 
     def run_async(self, work, on_done=None, on_error=None, busy_text=None):
+        if self.exit_event.is_set():
+            return
         if busy_text:
             self._set_busy(1, busy_text)
 
@@ -659,12 +670,17 @@ class UpdaterWindow:
             else:
                 self.post(self._finish_async, busy_text, on_done, result)
 
-        threading.Thread(target=worker, name="pyappify-updater-ui", daemon=True).start()
+        thread = threading.Thread(target=worker, name="pyappify-updater-ui", daemon=True)
+        self._workers = {item for item in self._workers if item.is_alive()}
+        self._workers.add(thread)
+        thread.start()
 
     def _finish_async(self, busy_text, callback, value):
+        if self.exit_event.is_set():
+            return
         if busy_text:
             self._set_busy(-1)
-        if callback and not self.exit_event.is_set():
+        if callback:
             callback(value)
 
     # -- layout --
@@ -1060,11 +1076,15 @@ class UpdaterWindow:
         self.theme.set_mode(mode)
 
     def _follow_system_theme(self):
+        if self.exit_event.is_set():
+            return
         if self.theme.mode == THEME_SYSTEM:
             self.theme.apply()
         self.root.after(3000, self._follow_system_theme)
 
     def _spin(self):
+        if self.exit_event.is_set():
+            return
         for row in self.steps.values():
             row.spin()
         self.root.after(40, self._spin)
@@ -1390,6 +1410,7 @@ class UpdaterWindow:
         self.log_path = os.path.join(directory, standalone.LOG_FILE_NAME)
         log = standalone_updater._setup_logging(self.log_path, console=False)
         log.addHandler(self.ui_handler)
+        self._ui_loggers.add(log)
         _state.pkg().logger = log
         return log
 
@@ -1506,14 +1527,15 @@ class UpdaterWindow:
         self.bind_text(self.progress_subtitle, "app_restarting" if restarted else "start_app_again")
         self.progress_subtitle.configure(style="Success.TLabel")
         self._clear_footer_buttons()
-        self._footer_button("close", self.root.destroy, accent=True)
+        self._footer_button("close", self.on_close, accent=True)
         keep = self._footer_button("keep_open", None)
         keep.configure(command=lambda: self._cancel_close(keep))
         self._countdown(SUCCESS_CLOSE_SECONDS)
 
     def _countdown(self, seconds):
+        self.close_after = None
         if seconds <= 0:
-            self.root.destroy()
+            self.on_close()
             return
         self.set_status("closing_in", seconds=seconds)
         self.close_after = self.root.after(1000, self._countdown, seconds - 1)
@@ -1545,7 +1567,7 @@ class UpdaterWindow:
             self._show_mirror_retry()
             self.retry_button = self._footer_button("retry_update", self._retry_update,
                                                     accent=True)
-        self._footer_button("close", self.root.destroy,
+        self._footer_button("close", self.on_close,
                             accent=self.manager_page is None and not retry)
         if self.manager_page is not None:
             self._footer_button("back_to_versions", self._back_to_manager, accent=not retry)
@@ -1652,11 +1674,40 @@ class UpdaterWindow:
         self.refresh_versions()
 
     def on_close(self):
+        if self.exit_event.is_set():
+            return
         if self.updating:
             messagebox.showinfo(self.tr("in_progress_title"), self.tr("in_progress_body"),
                                 parent=self.root)
             return
-        self.exit_event.set()
+        with self._post_lock:
+            self.exit_event.set()
+        if self.close_after is not None:
+            self.root.after_cancel(self.close_after)
+            self.close_after = None
+        self.root.withdraw()
+        self._finish_close()
+
+    def _finish_close(self):
+        if any(thread.is_alive() for thread in self._workers):
+            self.root.after(30, self._finish_close)
+            return
+        self._workers.clear()
+        for log in self._ui_loggers:
+            log.removeHandler(self.ui_handler)
+        self._ui_loggers.clear()
+        self.ui_handler.acquire()
+        try:
+            self.ui_handler._post = self.ui_handler._callback = None
+        finally:
+            self.ui_handler.release()
+        self.theme._listeners.clear()
+        self._texts.clear()
+        while True:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
         self.root.destroy()
 
 
@@ -1712,5 +1763,6 @@ def run_job_window(job_path):
     try:
         root.mainloop()
     finally:
+        del window._on_update_finished
         window.relaunch_pending_app()
     return result["code"]
